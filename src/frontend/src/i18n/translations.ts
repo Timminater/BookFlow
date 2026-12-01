@@ -498,7 +498,7 @@ const en = {
   'reader.version': 'Protocol version {version}',
   'reader.manualConfiguration': 'Manual configuration',
   'reader.manualConfigurationHelp':
-    'Open .kobo/Kobo/Kobo eReader.conf and set api_endpoint in [OneStoreServices] to your personal endpoint ending in {suffix}. Make a copy first; this changes Kobo Store/OverDrive behaviour.',
+    'BookFlow handles device sign-in and supplies your library. Official Kobo Store and OverDrive sync change when you use this configuration.',
   'reader.filtersInvalid': 'Filters must be a JSON object.',
   'reader.filtersLabel': 'Filters for {event}',
   'koboPanel.title': 'Kobo sync',
@@ -1441,7 +1441,7 @@ const nl: Record<TranslationKey, string> = {
   'reader.version': 'Protocolversie {version}',
   'reader.manualConfiguration': 'Handmatige configuratie',
   'reader.manualConfigurationHelp':
-    'Open .kobo/Kobo/Kobo eReader.conf en stel api_endpoint in [OneStoreServices] in op je persoonlijke endpoint dat eindigt op {suffix}. Maak eerst een kopie; dit wijzigt Kobo Store/OverDrive-gedrag.',
+    'BookFlow verzorgt de apparaataanmelding en levert je bibliotheek. Met deze instellingen verandert de synchronisatie met de Kobo Store en OverDrive.',
   'reader.filtersInvalid': 'Filters moeten een JSON-object zijn.',
   'reader.filtersLabel': 'Filters voor {event}',
   'koboPanel.title': 'Kobo-synchronisatie',

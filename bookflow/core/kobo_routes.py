@@ -109,7 +109,7 @@ def register_kobo_routes(
                     result["CurrentBookmark"].update(bookmark)
         return result
 
-    def authenticate(token: str) -> KoboAuthenticationResult:
+    def authenticate(token: str, *, allow_signed_out: bool = False) -> KoboAuthenticationResult:
         if not tls_guard():
             return None, (jsonify({"code": "tls_required", "message": "TLS is required"}), 400)
         try:
@@ -121,7 +121,10 @@ def register_kobo_routes(
             return None, (jsonify({"code": "rate_limited", "message": "Too many requests"}), 429)
         except KoboAuthenticationError:
             return None, (jsonify({"code": "unauthorized", "message": "Unauthorized"}), 401)
+        if authenticated.signed_out and not allow_signed_out:
+            return None, (jsonify({"code": "device_not_registered"}), 401)
         request.environ["bookflow.kobo_token_id"] = authenticated.token_id
+        request.environ["bookflow.kobo_registration"] = authenticated.registration_id
         return authenticated.user_id, None
 
     def record_sync_audit(
@@ -155,7 +158,7 @@ def register_kobo_routes(
     @blueprint.get("/<token>/v1/initialization")
     @blueprint.get("/<token>")
     def initialization(token: str) -> tuple[Response, int] | Response:
-        _user_id, failure = authenticate(token)
+        _user_id, failure = authenticate(token, allow_signed_out=True)
         if failure is not None:
             return failure
         response = jsonify({"Resources": kobo_protocol.resources(device_endpoint(token))})
@@ -164,6 +167,46 @@ def register_kobo_routes(
 
     def device_endpoint(token: str) -> str:
         return f"{request.url_root.rstrip('/')}/api/kobo/{token}"
+
+    @blueprint.post("/<token>/authority/api/Device/v1/RegisterOrUpdate")
+    def register_device(token: str) -> tuple[Response, int] | Response:
+        _, failure = authenticate(token, allow_signed_out=True)
+        if failure is not None:
+            return failure
+        registration = token_service.register_device(request.environ["bookflow.kobo_token_id"])
+        return jsonify(token_service.device_credentials(registration))
+
+    @blueprint.post("/<token>/authority/api/Device/v1/RefreshToken")
+    def refresh_device(token: str) -> tuple[Response, int] | Response:
+        _, failure = authenticate(token)
+        if failure is not None:
+            return failure
+        registration = request.environ["bookflow.kobo_registration"]
+        if registration is None:
+            return jsonify({"code": "device_not_registered"}), 401
+        return jsonify(token_service.device_credentials(registration))
+
+    @blueprint.route("/<token>/authority/api/Device/v1/SignOut", methods=["POST", "DELETE"])
+    def sign_out_device(token: str) -> tuple[Response, int] | Response:
+        _, failure = authenticate(token, allow_signed_out=True)
+        if failure is not None:
+            return failure
+        token_service.sign_out_device(request.environ["bookflow.kobo_token_id"])
+        return jsonify({})
+
+    @blueprint.post("/<token>/api/v3/content/checkforchanges")
+    @blueprint.get("/<token>/api/UserStorage/Metadata")
+    @blueprint.get("/<token>/api/internal/notebooks")
+    @blueprint.get("/<token>/api/v3/content/<uuid:content_id>/annotations")
+    def reading_services(token: str, **_kwargs: Any) -> tuple[Response, int] | Response:
+        _, failure = authenticate(token)
+        if failure is not None:
+            return failure
+        if request.path.endswith("/checkforchanges"):
+            return jsonify([])
+        if request.path.endswith("/Metadata"):
+            return jsonify({})
+        return jsonify({"data": [], "totalResults": 0})
 
     @blueprint.route("/<token>/oauth/.well-known/openid-configuration", methods=["GET", "POST"])
     def device_oidc_discovery(token: str) -> tuple[Response, int] | Response:
@@ -195,9 +238,13 @@ def register_kobo_routes(
         if failure is not None:
             return failure
         # Nickel's identity bootstrap is separate from /v1/auth/device.
-        # These opaque compatibility tokens grant no BookFlow access; the
-        # personal URL token must authenticate every resource independently.
-        access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        # Every resource still authenticates the revocable personal URL.
+        registration = request.environ["bookflow.kobo_registration"]
+        if registration:
+            credentials = token_service.device_credentials(registration)
+            access, refresh = credentials["AccessToken"], credentials["RefreshToken"]
+        else:
+            access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         return jsonify(
             {
                 "access_token": access,
@@ -235,7 +282,9 @@ def register_kobo_routes(
         user_id, failure = authenticate(token)
         if failure is not None:
             return failure
-        payload = request.get_json(silent=True)
+        payload = (
+            {} if request.environ["bookflow.kobo_registration"] else request.get_json(silent=True)
+        )
         if not isinstance(payload, dict):
             return jsonify({"code": "invalid_request"}), 400
         # These compatibility values do not grant access. Every subsequent

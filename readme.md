@@ -229,8 +229,10 @@ proxy and make the proxy strip and replace identity headers.
 
 BookFlow provides a Kobo-compatible API under a per-device secret URL. The
 Reader settings page can create a ten-minute pairing code for the Windows
-patcher, which changes only Kobo's `api_endpoint` setting and keeps recoverable
-backups.
+patcher. BookFlow handles device registration, token renewal, sign-out and
+library sync. The patcher saves a recoverable backup before configuring the
+reader. For existing readers switching to BookFlow-only sync, apply the new
+patcher or update the service URLs using the [Kobo setup instructions](docs/kobo.md).
 
 Official images bundle and verify `kepubify` for both supported architectures.
 Derived KEPUB files are cached by source checksum, converter version, and

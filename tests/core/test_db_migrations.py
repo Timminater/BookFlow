@@ -59,6 +59,29 @@ def checksum(label: str) -> str:
     return hashlib.sha256(label.encode()).hexdigest()
 
 
+def test_device_session_upgrade_keeps_existing_kobo_pairings(tmp_path):
+    database = UserDB(str(tmp_path / "upgrade.db"))
+    database.initialize()
+    with sqlite3.connect(tmp_path / "upgrade.db") as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 33")
+        conn.execute("DROP TABLE kobo_device_sessions")
+        user = conn.execute(
+            "INSERT INTO users (username, role) VALUES ('paired', 'user')"
+        ).lastrowid
+        token = conn.execute(
+            "INSERT INTO kobo_tokens (user_id, token_prefix, token_hash) VALUES (?, 'prefix', 'hash')",
+            (user,),
+        ).lastrowid
+    database.initialize()
+    database.initialize()
+    with sqlite3.connect(tmp_path / "upgrade.db") as conn:
+        assert conn.execute("SELECT id, revoked_at FROM kobo_tokens").fetchall() == [(token, None)]
+        assert conn.execute("SELECT * FROM kobo_device_sessions").fetchall() == []
+        assert conn.execute(
+            "SELECT status FROM schema_migrations WHERE version = 33"
+        ).fetchone() == ("completed",)
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row

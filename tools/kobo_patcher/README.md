@@ -9,9 +9,9 @@ The patcher only identifies a mounted volume as a Kobo when all of these existin
 - `.kobo\KoboReader.sqlite`
 - `.kobo\version`
 
-It never opens the SQLite database. It changes only `api_endpoint` in `[OneStoreServices]`; ambiguous duplicate sections or endpoint lines are rejected. Before a patch, the original is preserved once as `Kobo eReader.conf.bookflow-original.backup`, and every mutating action creates another timestamped backup. Writes are staged and verified on the same volume before replacing the configuration.
+It configures `api_endpoint`, `authorize_endpoint`, `oauth_host`, `reading_services_host` and `notebooks` under `[OneStoreServices]`. It rejects ambiguous sections and service lines. Before a patch, the original is preserved once as `Kobo eReader.conf.bookflow-original.backup`, and every mutating action creates another timestamped backup. Writes are staged and verified on the same volume before replacing the configuration.
 
-`Restore from BookFlow backup` works offline. `Restore official Kobo sync` also works without a backup and changes only the endpoint to `https://storeapi.kobo.com`; it is not a factory reset.
+`Restore from BookFlow backup` works offline. `Restore official Kobo sync` also works without a backup. It resets the API endpoint to `https://storeapi.kobo.com` and clears BookFlow service overrides so the firmware can use its defaults again.
 
 If a write and its automatic rollback both fail, leave the Kobo connected. The
 patcher reports that condition explicitly; use a BookFlow backup restore

@@ -98,3 +98,10 @@ CREATE TABLE IF NOT EXISTS kobo_reading_states (
     PRIMARY KEY (user_id, book_id)
 );
 """
+
+KOBO_DEVICE_SESSIONS_SQL = """
+CREATE TABLE IF NOT EXISTS kobo_device_sessions (
+    token_id        INTEGER PRIMARY KEY REFERENCES kobo_tokens(id) ON DELETE CASCADE,
+    registration_id TEXT UNIQUE
+);
+"""

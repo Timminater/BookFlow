@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
-from .conf import OFFICIAL_KOBO_ENDPOINT, ConfError, KoboConf
+from .conf import BOOKFLOW_SERVICE_PATHS, OFFICIAL_KOBO_ENDPOINT, ConfError, KoboConf
 
 if TYPE_CHECKING:
     from .device import KoboDevice
@@ -158,23 +159,47 @@ class KoboPatcher:
         if self.path.read_bytes() != expected:
             raise PatchError("Kobo eReader.conf verification failed after writing")
 
-    def _update_endpoint(self, endpoint: str, *, create_section: bool) -> tuple[bytes, bytes]:
+    def _update_endpoint(
+        self, endpoint: str, *, restore_official: bool = False
+    ) -> tuple[bytes, bytes]:
         old = self._read_current()
         document = KoboConf.from_bytes(old)
         try:
-            document.set_endpoint(endpoint, create_section=create_section)
+            settings: dict[str, str | None] = {"api_endpoint": endpoint}
+            previous = (document.endpoint() or "").rstrip("/")
+            if "/api/kobo/" in urlsplit(previous).path:
+                for key, suffix in document.cached_resource_paths(previous).items():
+                    if key.casefold() != "api_endpoint":
+                        settings[key] = None if restore_official else endpoint + suffix
+            if restore_official:
+                for key in BOOKFLOW_SERVICE_PATHS:
+                    value = document.service_value(key)
+                    if value and "/api/kobo/" in urlsplit(value).path:
+                        settings[key] = None
+                for key in ("store_host", "store_home"):
+                    if (
+                        "/api/kobo/" in previous
+                        and document.service_value(key) == urlsplit(previous).netloc
+                    ):
+                        settings[key] = None
+            else:
+                settings.update(
+                    {key: endpoint + suffix for key, suffix in BOOKFLOW_SERVICE_PATHS.items()}
+                )
+            for key, value in settings.items():
+                document.set_service(key, value, create_section=restore_official)
             updated = document.to_bytes()
-            verified = KoboConf.from_bytes(updated).endpoint()
-        except ConfError as exc:
+            verified = KoboConf.from_bytes(updated)
+            if any(verified.service_value(key) != value for key, value in settings.items()):
+                raise PatchError("Endpoint verification failed")
+        except ValueError as exc:
             raise PatchError(str(exc)) from exc
-        if verified != endpoint:
-            raise PatchError("Endpoint verification failed")
         return old, updated
 
     def patch(self, endpoint: str) -> PatchResult:
         if not endpoint.startswith(("https://", "http://")):
             raise PatchError("BookFlow endpoint must be an HTTP(S) URL")
-        old, updated = self._update_endpoint(endpoint, create_section=False)
+        old, updated = self._update_endpoint(endpoint)
         self._ensure_original_backup(old)
         backup = self._timestamp_backup(old, "pre-patch")
         self._atomic_replace(updated, old)
@@ -206,7 +231,7 @@ class KoboPatcher:
         )
 
     def restore_official_sync(self) -> PatchResult:
-        current, updated = self._update_endpoint(OFFICIAL_KOBO_ENDPOINT, create_section=True)
+        current, updated = self._update_endpoint(OFFICIAL_KOBO_ENDPOINT, restore_official=True)
         safety = self._timestamp_backup(current, "pre-official-restore")
         self._atomic_replace(updated, current)
         return PatchResult(self.path, safety, OFFICIAL_KOBO_ENDPOINT)

@@ -6,6 +6,7 @@ recorded separately in docs/kobo.md.
 """
 
 import base64
+import hmac
 import json
 import sqlite3
 from pathlib import Path
@@ -14,12 +15,15 @@ from zipfile import ZipFile
 
 import pytest
 from flask import Flask
+from joserfc import jwt
+from joserfc.jwk import OctKey
 
 from bookflow.core.kepub_converter import validate_epub_container
 from bookflow.core.kobo_pairing import KoboPairingService
 from bookflow.core.kobo_pairing_routes import register_kobo_pairing_routes
 from bookflow.core.kobo_protocol import book_uuid
 from bookflow.core.kobo_routes import register_kobo_routes
+from bookflow.core.kobo_services import TokenService
 
 from .test_auth_api import main_module as main_module
 from .test_kobo_positions import write_epub
@@ -45,6 +49,74 @@ def _reader(fixture, guard=None, cover_fetcher=None, file_exporter=None):
     )
     token = fixture["tokens"].issue_token(user_id=user_id)
     return app.test_client(), f"/api/kobo/{token.token}"
+
+
+def test_bookflow_only_manual_sync_session_lifecycle(kobo_fixture, main_module):
+    client, base = _reader(kobo_fixture, guard=main_module.enforce_browser_mutation_origin)
+    resources = client.get(base + "/v1/initialization").json["Resources"]
+    authority = urlsplit(resources["authorize_endpoint"]).path + "/api/Device/v1"
+    assert authority == base + "/authority/api/Device/v1"
+    assert client.post(authority + "/RefreshToken").status_code == 401
+    response = client.post(
+        authority + "/RegisterOrUpdate",
+        headers={"Authorization": "Bearer unrelated-credential"},
+        json={"DeviceRegistrationId": "foreign-device"},
+    )
+    assert response.status_code == 200
+    session = response.json
+    registration = session["DeviceRegistrationId"]
+    assert registration != "foreign-device"
+    assert client.post(authority + "/RegisterOrUpdate").json["DeviceRegistrationId"] == registration
+    key = OctKey.import_key(hmac.digest(b"test-token-pepper", b"bookflow:device-jwt:v1", "sha256"))
+    claims = jwt.decode(session["AccessToken"], key, algorithms=["HS256"]).claims
+    assert claims["sub"] == claims["device_id"] == registration
+    assert (claims["aud"], claims["iss"], claims["scope"]) == (
+        "bookflow",
+        "urn:bookflow:device",
+        "bookflow.library",
+    )
+    assert claims["exp"] - claims["iat"] == 3600
+    assert base.split("/")[-1] not in json.dumps(claims)
+    refreshed = client.post(authority + "/RefreshToken").json
+    assert refreshed["DeviceRegistrationId"] == registration
+    assert refreshed["AccessToken"] != session["AccessToken"]
+    assert refreshed["RefreshToken"] != session["RefreshToken"]
+    oauth = client.post(base + "/oauth/connect/token").json
+    assert (
+        jwt.decode(oauth["access_token"], key, algorithms=["HS256"]).claims["sub"] == registration
+    )
+    assert client.post(base + "/v1/auth/device").status_code == 200
+    assert client.post(base + "/v1/analytics/gettests", json={}).status_code == 200
+    assert client.get(base + "/v1/library/sync").json[0]["NewEntitlement"]
+    assert urlsplit(resources["reading_services_host"]).path == base
+    assert client.post(base + "/api/v3/content/checkforchanges").json == []
+    assert client.get(base + "/api/UserStorage/Metadata").json == {}
+    assert client.get(urlsplit(resources["notebooks"]).path).json == {"data": [], "totalResults": 0}
+    annotations = f"/api/v3/content/{book_uuid(1)}/annotations"
+    assert client.get(base + annotations).json == {"data": [], "totalResults": 0}
+    assert client.get("/api/kobo/invalid" + annotations).status_code == 401
+
+    restarted = TokenService(str(kobo_fixture["db_path"]), pepper="test-token-pepper")
+    restarted.initialize()
+    pairing = restarted.authenticate(token=base.split("/")[-1], source_ip="127.0.0.1")
+    assert pairing.registration_id == registration
+    other = restarted.issue_token(user_id=kobo_fixture["other_user"]["id"])
+    other_authority = authority.replace(base, f"/api/kobo/{other.token}")
+    assert client.post(other_authority + "/RefreshToken").status_code == 401
+    assert (
+        client.post(other_authority + "/RegisterOrUpdate").json["DeviceRegistrationId"]
+        != registration
+    )
+    assert client.post(authority + "/SignOut").status_code == 200
+    assert client.delete(authority + "/SignOut").status_code == 200
+    assert client.post(authority + "/RefreshToken").status_code == 401
+    assert client.get(base + "/v1/library/sync").status_code == 401
+    assert client.post(other_authority + "/RefreshToken").status_code == 200
+    assert client.get(base + "/v1/initialization").status_code == 200
+    assert client.post(authority + "/RegisterOrUpdate").json["DeviceRegistrationId"] != registration
+    assert restarted.revoke_token(user_id=pairing.user_id, token_id=pairing.token_id)
+    assert client.post(authority + "/RegisterOrUpdate").status_code == 401
+    assert client.get(base + "/v1/library/sync").status_code == 401
 
 
 def test_exported_download_and_bidirectional_sentence_position(kobo_fixture):

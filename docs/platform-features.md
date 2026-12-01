@@ -51,17 +51,17 @@ The patcher:
 - requires an explicit selection when more than one Kobo is connected and
   shows volume, firmware/platform, model and a masked serial;
 - never opens `KoboReader.sqlite`;
-- changes only `api_endpoint` in `[OneStoreServices]` while preserving encoding,
+- configures the BookFlow library, registration, OAuth and reading service URLs in `[OneStoreServices]` while preserving encoding,
   BOM, comments, order and line endings;
 - creates an immutable original backup and timestamped safety backups;
 - can restore a selected full backup offline;
-- can restore only `https://storeapi.kobo.com` when no backup exists;
+- can restore the official API endpoint and clear BookFlow service overrides without a backup;
 - verifies every write and offers a user-triggered safe-eject action.
 
 The download manifest exposes protocol, release, size and SHA-256. Cached
 release assets are rechecked against their checksum and SPDX SBOM before every
 download. If no compatible artifact exists, the Reader screen shows the
-manual `api_endpoint` instructions instead of offering an unverified file.
+manual reader configuration instructions.
 
 Production Kobo endpoints end at `/api/kobo/<token>`. The older `sync_url`
 response is retained as a deprecated compatibility field.
