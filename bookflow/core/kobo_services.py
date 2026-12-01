@@ -9,11 +9,17 @@ import json
 import secrets
 import sqlite3
 import threading
+import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
-from bookflow.core.kobo_db import KOB0_DB_SQL, KOBO_AUTH_RATE_LIMIT_SQL
+from joserfc import jwt
+from joserfc.jwk import OctKey
+
+from bookflow.core.kobo_db import KOB0_DB_SQL, KOBO_AUTH_RATE_LIMIT_SQL, KOBO_DEVICE_SESSIONS_SQL
 
 _CURSOR_VERSION = 1
 _SYNC_BATCH_SIZE = 100
@@ -62,6 +68,8 @@ class AuthenticatedKoboToken:
     token_id: int
     user_id: int
     prefix: str
+    registration_id: str | None
+    signed_out: bool
 
 
 @dataclass(frozen=True)
@@ -100,7 +108,9 @@ class _KoboSQLiteService:
         with self._lock:
             conn = self._connect()
             try:
-                conn.executescript(KOB0_DB_SQL + KOBO_AUTH_RATE_LIMIT_SQL)
+                conn.executescript(
+                    KOB0_DB_SQL + KOBO_AUTH_RATE_LIMIT_SQL + KOBO_DEVICE_SESSIONS_SQL
+                )
             finally:
                 conn.close()
 
@@ -124,11 +134,62 @@ class TokenService(_KoboSQLiteService):
         if max_requests_per_window < 1 or window <= timedelta(0):
             raise ValueError("Kobo rate-limit settings must be positive")
         self._pepper = pepper
+        self._device_key = OctKey.import_key(
+            hmac.digest(pepper, b"bookflow:device-jwt:v1", "sha256")
+        )
         self._max_requests_per_window = max_requests_per_window
         self._window = window
 
     def _hash_token(self, token: str) -> str:
         return hmac.new(self._pepper, token.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def register_device(self, token_id: int) -> str:
+        """Allocate one local identity per pairing, including after an explicit sign-out."""
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                """
+                INSERT INTO kobo_device_sessions (token_id, registration_id) VALUES (?, ?)
+                ON CONFLICT(token_id) DO UPDATE SET
+                    registration_id = COALESCE(registration_id, excluded.registration_id)
+                RETURNING registration_id
+                """,
+                (token_id, str(uuid4())),
+            ).fetchone()
+            return str(row["registration_id"])
+
+    def sign_out_device(self, token_id: int) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO kobo_device_sessions (token_id, registration_id) VALUES (?, NULL)
+                ON CONFLICT(token_id) DO UPDATE SET registration_id = NULL
+                """,
+                (token_id,),
+            )
+
+    def device_credentials(self, registration: str) -> dict[str, str]:
+        """Nickel requires a JWT. Resource access still requires the personal pairing URL."""
+        now = int(time.time())
+        claims = {
+            "iss": "urn:bookflow:device",
+            "aud": "bookflow",
+            "sub": registration,
+            "device_id": registration,
+            "device_user_id": registration,
+            "client_id": "bookflow-reader",
+            "scope": "bookflow.library",
+            "iat": now,
+            "nbf": now - 60,
+            "exp": now + 3600,
+            "jti": str(uuid4()),
+        }
+        return {
+            "DeviceRegistrationId": registration,
+            "AccessToken": jwt.encode({"alg": "HS256", "typ": "JWT"}, claims, self._device_key),
+            "RefreshToken": secrets.token_urlsafe(32),
+            "AffiliateId": "",
+            "AffiliateName": "",
+        }
 
     @staticmethod
     def _validate_source_ip(source_ip: str) -> str:
@@ -247,8 +308,10 @@ class TokenService(_KoboSQLiteService):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT id, user_id, token_prefix, token_hash, revoked_at "
-                    "FROM kobo_tokens WHERE token_prefix = ?",
+                    "SELECT t.*, s.registration_id, "
+                    "(s.token_id IS NOT NULL AND s.registration_id IS NULL) AS signed_out "
+                    "FROM kobo_tokens t LEFT JOIN kobo_device_sessions s ON t.id = s.token_id "
+                    "WHERE t.token_prefix = ?",
                     (token[:12],),
                 ).fetchone()
                 valid = (
@@ -280,6 +343,8 @@ class TokenService(_KoboSQLiteService):
                     token_id=int(row["id"]),
                     user_id=int(row["user_id"]),
                     prefix=str(row["token_prefix"]),
+                    registration_id=row["registration_id"],
+                    signed_out=bool(row["signed_out"]),
                 )
             except KoboError:
                 conn.rollback()

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from kobo_patcher.conf import OFFICIAL_KOBO_ENDPOINT
+from kobo_patcher.conf import OFFICIAL_KOBO_ENDPOINT, KoboConf
 from kobo_patcher.device import KoboDevice
 from kobo_patcher.service import KoboPatcher, PatchError
 
@@ -46,6 +46,47 @@ def test_patch_never_opens_or_changes_sqlite_database(tmp_path, monkeypatch):
     KoboPatcher(device).patch("https://bookflow.example/api/kobo/abc")
     with path_open(database, "rb") as stream:
         assert stream.read() == original_database
+
+
+def test_patcher_upgrades_existing_pairing_and_can_restore_offline(tmp_path):
+    source = (
+        b"[General]\r\nnotebooks=keep\r\n[OneStoreServices]\r\n"
+        b"api_endpoint=https://old.example/api/kobo/old\r\n"
+        b"library_sync=https://old.example/api/kobo/old/v1/library/sync\r\n"
+        b"custom=https://old.example/api/kobo/older/keep\r\n"
+        b"authorize_endpoint=https://authorize.kobo.com"
+    )
+    patcher = KoboPatcher(make_device(tmp_path, source))
+    base = "https://books.example/api/kobo/personal"
+    patcher.patch(base)
+    first = patcher.path.read_bytes()
+    config = KoboConf(first)
+    assert config.endpoint() == base
+    assert config.service_value("library_sync") == base + "/v1/library/sync"
+    assert config.service_value("custom") == "https://old.example/api/kobo/older/keep"
+    assert config.service_value("authorize_endpoint") == base + "/authority"
+    assert config.service_value("oauth_host") == base + "/oauth"
+    assert config.service_value("reading_services_host") == base
+    assert config.service_value("notebooks") == base + "/api/internal/notebooks"
+    patcher.patch(base)
+    assert patcher.path.read_bytes() == first
+    patcher.restore_official_sync()
+    restored = patcher.path.read_bytes()
+    assert b"books.example/api/kobo/" not in restored
+    assert KoboConf(restored).service_value("library_sync") is None
+    assert b"[General]\r\nnotebooks=keep\r\n" in restored
+    assert KoboConf(restored).endpoint() == OFFICIAL_KOBO_ENDPOINT
+    patcher.restore_backup()
+    assert patcher.path.read_bytes() == source
+
+
+def test_duplicate_registration_endpoint_leaves_reader_unchanged(tmp_path):
+    source = b"[OneStoreServices]\nauthorize_endpoint=a\nauthorize_endpoint=b\n"
+    patcher = KoboPatcher(make_device(tmp_path, source))
+    with pytest.raises(PatchError, match="Multiple active authorize_endpoint"):
+        patcher.patch("https://books.example/api/kobo/personal")
+    assert patcher.path.read_bytes() == source
+    assert not patcher.available_backups()
 
 
 def test_official_restore_works_without_backups_or_section(tmp_path):

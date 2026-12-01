@@ -12,7 +12,8 @@ and Tk, so users do not need to install a runtime.
 2. Connect the Kobo via USB, choose **Connect** on the reader, and select the
    intended reader. If several devices are attached, selection is mandatory.
 3. Review the account, server and device, then confirm. The wizard makes a
-   configuration backup, creates the account's Kobo token, writes `api_endpoint`
+   configuration backup, creates the account's Kobo token, writes the five service URLs,
+   updates cached resources that still reference the old BookFlow token
    and verifies the result. A failed write attempts rollback and revokes the new
    token. BookFlow currently permits one active reader token per user: a new
    pairing replaces that user's previous token.
@@ -23,6 +24,32 @@ The official Kobo Store/OverDrive synchronization changes when using BookFlow.
 Existing files and `KoboReader.sqlite` are not edited by the patcher. The
 offline restore option can restore a saved configuration or the official Kobo
 endpoint without an account login.
+
+## Upgrading an existing reader or configuring it manually
+
+After updating the server, run the matching patcher once on each reader that
+needs BookFlow-only sync. You can also keep an existing personal URL and set
+the following values in `.kobo/Kobo/Kobo eReader.conf` under the existing
+`[OneStoreServices]` section. Back up the file first. Replace `BASE` in each
+line with the full personal HTTPS URL ending in `/api/kobo/<token>`.
+
+```ini
+api_endpoint=BASE
+authorize_endpoint=BASE/authority
+oauth_host=BASE/oauth
+reading_services_host=BASE
+notebooks=BASE/api/internal/notebooks
+```
+
+Safely eject, disconnect, restart the reader and choose **Sync now**. Reader
+settings in BookFlow can generate and copy all five lines together. Generating
+a new URL invalidates the previous pairing. Restore the configuration backup
+to return to the exact previous service settings.
+
+BookFlow issues its own device identity and short-lived access tokens. The
+personal URL authenticates registration, renewal and library requests. Signing
+out ends the device session. Revoking the pairing in BookFlow also disables
+re-registration with that URL. BookFlow leaves firmware update settings alone.
 
 ## Docker and Unraid
 

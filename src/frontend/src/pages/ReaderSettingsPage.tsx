@@ -7,6 +7,14 @@ import type { V1PatcherManifest, V1PushRule, V1PushSubscription } from '../types
 
 const copy = async (value: string) => navigator.clipboard?.writeText(value);
 const absoluteUrl = (value: string): string => new URL(value, window.location.origin).toString();
+const koboSettings = (endpoint: string) =>
+  [
+    `api_endpoint=${endpoint}`,
+    `authorize_endpoint=${endpoint}/authority`,
+    `oauth_host=${endpoint}/oauth`,
+    `reading_services_host=${endpoint}`,
+    `notebooks=${endpoint}/api/internal/notebooks`,
+  ].join('\n');
 const decodeVapidKey = (value: string): Uint8Array<ArrayBuffer> => {
   const padded = value
     .replace(/-/g, '+')
@@ -218,11 +226,7 @@ export const ReaderSettingsPage = ({
 
           <section className="mt-6 border-t border-(--border-muted) pt-5">
             <h3 className="font-medium">{t('reader.manualConfiguration')}</h3>
-            <p className="mt-2 text-sm opacity-65">
-              {t('reader.manualConfigurationHelp', {
-                suffix: patcher?.manual_endpoint_suffix ?? '/api/kobo/&lt;persoonlijk-token&gt;',
-              })}
-            </p>
+            <p className="mt-2 text-sm opacity-65">{t('reader.manualConfigurationHelp')}</p>
             <ol className="mt-4 list-decimal space-y-2 pl-5 text-sm leading-6">
               <li>
                 {language === 'nl'
@@ -236,14 +240,10 @@ export const ReaderSettingsPage = ({
               <li>
                 {language === 'nl' ? 'Zoek of maak de sectie ' : 'Find or create the section '}
                 <code className="rounded bg-(--bg-soft) px-1">[OneStoreServices]</code>{' '}
-                {language === 'nl'
-                  ? 'en vervang of voeg daar de regel '
-                  : 'and replace or add the line '}
-                <code className="rounded bg-(--bg-soft) px-1">
-                  api_endpoint=&lt;
-                  {language === 'nl' ? 'jouw persoonlijke URL' : 'your personal URL'}&gt;
-                </code>{' '}
-                {language === 'nl' ? 'toe.' : 'there.'}
+                {text(
+                  'en vervang of voeg de vijf regels toe die BookFlow hieronder voor je genereert. Laat de overige instellingen staan.',
+                  'and replace or add the five lines generated below. Keep the other settings.',
+                )}
               </li>
               <li>
                 {language === 'nl'
@@ -257,8 +257,8 @@ export const ReaderSettingsPage = ({
               </li>
               <li>
                 {language === 'nl'
-                  ? 'Herstel de reservekopie, of zet api_endpoint=https://storeapi.kobo.com, om de officiële Kobo Store/OverDrive-sync terug te zetten.'
-                  : 'Restore the backup, or set api_endpoint=https://storeapi.kobo.com, to return to official Kobo Store/OverDrive sync.'}
+                  ? 'Herstel de reservekopie om terug te gaan naar de officiële Kobo-synchronisatie.'
+                  : 'Restore the backup to return to official Kobo synchronization.'}
               </li>
             </ol>
             <div className="mt-4 flex flex-wrap gap-3">
@@ -275,7 +275,7 @@ export const ReaderSettingsPage = ({
                 <>
                   <button
                     type="button"
-                    onClick={() => void copy(manualEndpoint.value)}
+                    onClick={() => void copy(koboSettings(manualEndpoint.value))}
                     className="rounded-md border border-(--border-muted) px-3 py-2 text-sm font-medium"
                   >
                     {t('reader.copy')}
@@ -295,11 +295,11 @@ export const ReaderSettingsPage = ({
               <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-4">
                 <p className="text-sm font-medium">
                   {language === 'nl'
-                    ? 'Je persoonlijke endpoint (wordt slechts eenmaal getoond)'
-                    : 'Your personal endpoint (shown only once)'}
+                    ? 'Je persoonlijke Kobo-instellingen (eenmalig zichtbaar)'
+                    : 'Your personal Kobo settings (shown only once)'}
                 </p>
-                <code className="mt-2 block overflow-x-auto rounded bg-(--bg) px-3 py-2 text-sm">
-                  api_endpoint={manualEndpoint.value}
+                <code className="mt-2 block overflow-x-auto rounded bg-(--bg) px-3 py-2 text-sm whitespace-pre">
+                  {koboSettings(manualEndpoint.value)}
                 </code>
                 <p className="mt-2 text-xs opacity-70">
                   {language === 'nl'

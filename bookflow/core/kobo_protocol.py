@@ -11,6 +11,7 @@ import json
 import re
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 _BOOK_PREFIX = "bf000000-0000-4000-8000-"
@@ -61,6 +62,9 @@ def resources(endpoint: str) -> dict[str, Any]:
         "user_platform": "/v1/user/platform",
         "user_loyalty_benefits": "/v1/user/loyalty/benefits",
         "oauth_host": "/oauth",
+        "authorize_endpoint": "/authority",
+        "reading_services_host": "",
+        "notebooks": "/api/internal/notebooks",
         "tags": "/v1/library/tags",
         "featured_lists": "/v1/products/featured",
         "featured_list": "/v1/products/featured/{FeaturedListId}",
@@ -71,8 +75,8 @@ def resources(endpoint: str) -> dict[str, Any]:
     return {
         **{key: endpoint + path for key, path in paths.items()},
         "image_host": endpoint,
-        "store_host": "www.kobo.com",
-        "store_home": "www.kobo.com/{region}/{language}",
+        "store_host": urlsplit(endpoint).netloc,
+        "store_home": urlsplit(endpoint).netloc,
         # Nickel stores these as string-valued OneStoreServices settings.
         # Omitting use_one_store can leave the reader on its legacy sync flow.
         "use_one_store": "True",

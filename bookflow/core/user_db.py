@@ -19,7 +19,12 @@ from bookflow.core.book_matcher import normalize_isbn
 from bookflow.core.db_migrations import Migration, SQLiteMigrator
 from bookflow.core.durable_jobs import BACKGROUND_JOBS_TABLE_SQL
 from bookflow.core.kepub_cache_schema import KEPUB_CONVERSION_CACHE_MIGRATION_SQL
-from bookflow.core.kobo_db import KOB0_DB_SQL, KOBO_AUTH_RATE_LIMIT_SQL, KOBO_READING_STATES_SQL
+from bookflow.core.kobo_db import (
+    KOB0_DB_SQL,
+    KOBO_AUTH_RATE_LIMIT_SQL,
+    KOBO_DEVICE_SESSIONS_SQL,
+    KOBO_READING_STATES_SQL,
+)
 from bookflow.core.logger import setup_logger
 from bookflow.core.metadata_history_schema import METADATA_FIELD_HISTORY_MIGRATION_SQL
 from bookflow.core.platform_features_schema import PLATFORM_FEATURES_MIGRATION_SQL
@@ -1133,6 +1138,7 @@ CREATE TABLE incorrect_file_reports (
 CREATE INDEX idx_incorrect_file_reports_process ON incorrect_file_reports(request_process_id);
 """
 _MIGRATION_032_CHECKSUM = hashlib.sha256(_MIGRATION_032_DEFINITION.encode()).hexdigest()
+_MIGRATION_033_CHECKSUM = hashlib.sha256(KOBO_DEVICE_SESSIONS_SQL.encode()).hexdigest()
 
 
 def _require_loaded_user(user: dict[str, Any] | None) -> dict[str, Any]:
@@ -1456,6 +1462,12 @@ class UserDB:
                             checksum=_MIGRATION_032_CHECKSUM,
                             apply=self._apply_migration_032,
                         ),
+                        Migration(
+                            version=33,
+                            name="kobo-local-device-sessions",
+                            checksum=_MIGRATION_033_CHECKSUM,
+                            apply=self._apply_migration_033,
+                        ),
                     ),
                 )
                 migrator.migrate()
@@ -1737,6 +1749,10 @@ class UserDB:
     @staticmethod
     def _apply_migration_032(conn: sqlite3.Connection) -> None:
         _execute_sql_script(conn, _MIGRATION_032_DEFINITION)
+
+    @staticmethod
+    def _apply_migration_033(conn: sqlite3.Connection) -> None:
+        _execute_sql_script(conn, KOBO_DEVICE_SESSIONS_SQL)
 
     @staticmethod
     def _backfill_catalog_phase_one(conn: sqlite3.Connection) -> None:

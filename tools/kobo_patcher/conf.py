@@ -7,9 +7,14 @@ import re
 from dataclasses import dataclass
 
 OFFICIAL_KOBO_ENDPOINT = "https://storeapi.kobo.com"
+BOOKFLOW_SERVICE_PATHS = {
+    "authorize_endpoint": "/authority",
+    "oauth_host": "/oauth",
+    "reading_services_host": "",
+    "notebooks": "/api/internal/notebooks",
+}
 
 _SECTION = re.compile(r"^\s*\[\s*([^]\r\n]+?)\s*\]\s*(?:[;#].*)?$")
-_ENDPOINT = re.compile(r"^(\s*api_endpoint\s*=\s*)(.*?)(\s*(?:[;#].*)?)$")
 
 
 class ConfError(ValueError):
@@ -94,53 +99,67 @@ class KoboConf:
         return [(start, end)]
 
     def endpoint(self) -> str | None:
-        sections = self._sections()
-        if not sections:
-            return None
-        _, end = sections[0]
-        start = sections[0][0]
-        matches: list[str] = []
-        for line in self._lines[start + 1 : end]:
-            body, _ = self._without_newline(line)
-            match = _ENDPOINT.match(body)
-            if match:
-                matches.append(match.group(2).strip())
+        return self.service_value("api_endpoint")
+
+    def _setting(self, key: str) -> tuple[int, re.Match[str]] | None:
+        pattern = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)(.*?)(\s*(?:[;#].*)?)$", re.I)
+        matches = []
+        for start, end in self._sections():
+            for index in range(start + 1, end):
+                body, _ = self._without_newline(self._lines[index])
+                match = pattern.match(body)
+                if match:
+                    matches.append((index, match))
         if len(matches) > 1:
-            raise ConfError("Multiple active api_endpoint values found; refusing to guess")
+            raise ConfError(f"Multiple active {key} values found; refusing to guess")
         return matches[0] if matches else None
 
+    def service_value(self, key: str) -> str | None:
+        setting = self._setting(key)
+        return setting[1].group(2).strip() if setting else None
+
+    def cached_resource_paths(self, base: str) -> dict[str, str]:
+        """Nickel may cache library URLs from initialization, including the old token."""
+        paths = {}
+        for start, end in self._sections():
+            for line in self._lines[start + 1 : end]:
+                key, _, raw = line.partition("=")
+                key = key.strip()
+                if key.isidentifier():
+                    value = re.split("[;#]", raw, maxsplit=1)[0].strip()
+                    if value == base or value.startswith(base + "/"):
+                        paths[key] = value[len(base) :]
+        return paths
+
     def set_endpoint(self, endpoint: str, *, create_section: bool = True) -> None:
-        if not endpoint or "\r" in endpoint or "\n" in endpoint:
+        self.set_service("api_endpoint", endpoint, create_section=create_section)
+
+    def set_service(self, key: str, value: str | None, *, create_section: bool = False) -> None:
+        if value is not None and (not value or "\r" in value or "\n" in value):
             raise ConfError("Endpoint must be one non-empty line")
         sections = self._sections()
         newline = self._newline()
         if not sections:
+            if value is None:
+                return
             if not create_section:
                 raise ConfError("[OneStoreServices] is missing")
             if self._lines and not self._lines[-1].endswith(("\n", "\r")):
                 self._lines[-1] += newline
-            self._lines.extend(
-                [f"[OneStoreServices]{newline}", f"api_endpoint={endpoint}{newline}"]
-            )
-            return
-
-        start, end = sections[0]
-        matches: list[int] = []
-        for index in range(start + 1, end):
-            body, _ = self._without_newline(self._lines[index])
-            if _ENDPOINT.match(body):
-                matches.append(index)
-        if len(matches) > 1:
-            raise ConfError("Multiple active api_endpoint values found; refusing to guess")
-        if matches:
-            index = matches[0]
-            body, ending = self._without_newline(self._lines[index])
-            match = _ENDPOINT.match(body)
-            if match is None:
-                raise ConfError("Could not safely parse api_endpoint")
-            self._lines[index] = f"{match.group(1)}{endpoint}{match.group(3)}{ending}"
-            return
-        self._lines.insert(end, f"api_endpoint={endpoint}{newline}")
+            self._lines.append(f"[OneStoreServices]{newline}")
+        setting = self._setting(key)
+        if setting:
+            index, match = setting
+            if value is None:
+                del self._lines[index]
+            else:
+                _, ending = self._without_newline(self._lines[index])
+                self._lines[index] = f"{match.group(1)}{value}{match.group(3)}{ending}"
+        elif value is not None:
+            _, end = self._sections()[0]
+            if not self._lines[end - 1].endswith(("\n", "\r")):
+                self._lines[end - 1] += newline
+            self._lines.insert(end, f"{key}={value}{newline}")
 
     def has_usable_structure(self) -> bool:
         """Require a basic, unambiguous INI document before restoring a full backup."""

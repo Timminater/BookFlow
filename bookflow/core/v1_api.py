@@ -444,6 +444,16 @@ def register_v1_api(
                 "/api/kobo/{token}/v1/initialization": {
                     "get": {"summary": "Initialize a paired Kobo device"}
                 },
+                "/api/kobo/{token}/authority/api/Device/v1/RegisterOrUpdate": {
+                    "post": {"summary": "Register the paired reader with BookFlow"}
+                },
+                "/api/kobo/{token}/authority/api/Device/v1/RefreshToken": {
+                    "post": {"summary": "Renew a registered BookFlow device session"}
+                },
+                "/api/kobo/{token}/authority/api/Device/v1/SignOut": {
+                    "post": {"summary": "End the registered device session"},
+                    "delete": {"summary": "End the registered device session"},
+                },
                 "/api/kobo/{token}/v1/library/sync": {
                     "get": {"summary": "Synchronize entitled Kobo library changes"}
                 },
