@@ -10,13 +10,13 @@ import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from ipaddress import ip_address
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 from flask import Blueprint, Response, jsonify, request, send_file
 
 from bookflow.core import kobo_discover, kobo_positions, kobo_protocol
+from bookflow.core.file_download_audit import audit_file_download
 from bookflow.core.kepub_converter import KepubConversionError
 from bookflow.core.kobo_services import (
     KoboAuthenticationError,
@@ -28,9 +28,11 @@ from bookflow.core.path_security import PathInput, PathSecurityError, resolve_li
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from bookflow.core.kobo_discover import KoboDiscoverService
     from bookflow.core.kobo_services import KoboSyncService, TokenService
+    from bookflow.core.user_db import UserDB
 
 KOB0_CONTRACT_FIXTURES: dict[str, dict[str, Any]] = {
     "initialization": {
@@ -71,6 +73,7 @@ def register_kobo_routes(
     sync_audit_recorder: SyncAuditRecorder | None = None,
     file_exporter: DeviceFileExporter | None = None,
     discover_service: KoboDiscoverService | None = None,
+    user_db: UserDB | None = None,
 ) -> Blueprint:
     """Create and register Kobo token routes without touching application bootstrap.
 
@@ -823,12 +826,21 @@ def register_kobo_routes(
             return failure
         user_id = cast(int, user_id)
         try:
-            _, _, path = device_file(user_id, file_id)
+            device_book_file, _, path = device_file(user_id, file_id)
         except KoboEntitlementError:
             return jsonify({"code": "not_found", "message": "File not found"}), 404
         except KepubConversionError, PathSecurityError:
             return jsonify({"code": "file_unavailable", "message": "File is unavailable"}), 404
-        return send_file(path, as_attachment=True, download_name=Path(path).name)
+        response = send_file(path, as_attachment=True, download_name=path.name)
+        audit_file_download(
+            user_db,
+            response,
+            user_id=user_id,
+            book_id=device_book_file["book_id"],
+            file_name=path.name,
+            file_format=device_book_file["file_format"],
+        )
+        return response
 
     @blueprint.get("/<token>/v1/books/<int:book_id>/cover")
     def book_cover(token: str, book_id: int) -> tuple[Response, int] | Response:

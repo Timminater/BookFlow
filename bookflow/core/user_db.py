@@ -1139,6 +1139,15 @@ CREATE INDEX idx_incorrect_file_reports_process ON incorrect_file_reports(reques
 """
 _MIGRATION_032_CHECKSUM = hashlib.sha256(_MIGRATION_032_DEFINITION.encode()).hexdigest()
 _MIGRATION_033_CHECKSUM = hashlib.sha256(KOBO_DEVICE_SESSIONS_SQL.encode()).hexdigest()
+_MIGRATION_034_DEFINITION = """
+ALTER TABLE user_file_download_events ADD COLUMN channel TEXT NOT NULL DEFAULT 'web'
+    CHECK (channel IN ('web', 'kobo'));
+ALTER TABLE user_file_download_events ADD COLUMN web_session_id INTEGER
+    REFERENCES user_web_sessions(id) ON DELETE SET NULL;
+ALTER TABLE user_file_download_events ADD COLUMN kobo_registration_id TEXT;
+ALTER TABLE user_file_download_events ADD COLUMN kobo_token_id INTEGER;
+"""
+_MIGRATION_034_CHECKSUM = hashlib.sha256(_MIGRATION_034_DEFINITION.encode()).hexdigest()
 
 
 def _require_loaded_user(user: dict[str, Any] | None) -> dict[str, Any]:
@@ -1468,6 +1477,12 @@ class UserDB:
                             checksum=_MIGRATION_033_CHECKSUM,
                             apply=self._apply_migration_033,
                         ),
+                        Migration(
+                            version=34,
+                            name="download-audit-client-identity",
+                            checksum=_MIGRATION_034_CHECKSUM,
+                            apply=self._apply_migration_034,
+                        ),
                     ),
                 )
                 migrator.migrate()
@@ -1753,6 +1768,10 @@ class UserDB:
     @staticmethod
     def _apply_migration_033(conn: sqlite3.Connection) -> None:
         _execute_sql_script(conn, KOBO_DEVICE_SESSIONS_SQL)
+
+    @staticmethod
+    def _apply_migration_034(conn: sqlite3.Connection) -> None:
+        _execute_sql_script(conn, _MIGRATION_034_DEFINITION)
 
     @staticmethod
     def _backfill_catalog_phase_one(conn: sqlite3.Connection) -> None:
@@ -2734,8 +2753,14 @@ class UserDB:
         user_agent: str | None,
         file_name: str,
         file_format: str | None,
+        web_session_key: str | None = None,
+        kobo_registration_id: str | None = None,
+        kobo_token_id: int | None = None,
     ) -> None:
         """Persist one successful authenticated file-delivery request."""
+        session_key_hash = (
+            hashlib.sha256(web_session_key.encode()).hexdigest() if web_session_key else None
+        )
         with self._lock:
             conn = self._connect()
             try:
@@ -2743,8 +2768,12 @@ class UserDB:
                     """
                     INSERT INTO user_file_download_events (
                         user_id, book_id, history_id, source_ip, user_agent,
-                        file_name, file_format
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        file_name, file_format, channel, web_session_id,
+                        kobo_registration_id, kobo_token_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, (
+                        SELECT id FROM user_web_sessions
+                        WHERE user_id = ? AND session_key_hash = ?
+                    ), ?, ?)
                     """,
                     (
                         user_id,
@@ -2754,6 +2783,11 @@ class UserDB:
                         str(user_agent or "")[:512] or None,
                         str(file_name or "download")[:512],
                         str(file_format or "")[:32] or None,
+                        "kobo" if kobo_token_id is not None else "web",
+                        user_id,
+                        session_key_hash,
+                        kobo_registration_id,
+                        kobo_token_id,
                     ),
                 )
                 conn.commit()
@@ -2853,7 +2887,8 @@ class UserDB:
             file_downloads = conn.execute(
                 """
                 SELECT id, book_id, history_id, source_ip, user_agent,
-                       file_name, file_format, created_at
+                       file_name, file_format, created_at, channel, web_session_id,
+                       kobo_registration_id, kobo_token_id
                 FROM user_file_download_events
                 WHERE user_id = ?
                 ORDER BY created_at DESC, id DESC LIMIT ?
@@ -2862,7 +2897,7 @@ class UserDB:
             ).fetchall()
             chronological_downloads = conn.execute(
                 """
-                SELECT source_ip, created_at FROM user_file_download_events
+                SELECT source_ip, created_at, channel FROM user_file_download_events
                 WHERE user_id = ?
                   AND created_at >= datetime('now', '-14 days')
                 ORDER BY created_at ASC, id ASC
@@ -2913,7 +2948,12 @@ class UserDB:
 
         now = datetime.now(UTC)
         kobo_risk = self._ip_switch_risk(chronological)
-        download_risk = self._ip_switch_risk(chronological_downloads)
+        download_risks = [
+            self._ip_switch_risk(
+                [row for row in chronological_downloads if row["channel"] == channel]
+            )
+            for channel in ("web", "kobo")
+        ]
         serialized_sessions = []
         for row in web_sessions:
             item = dict(row)
@@ -2956,10 +2996,15 @@ class UserDB:
             "downloads": {
                 "recent_downloads": [dict(row) for row in file_downloads],
                 "download_count": len(chronological_downloads),
-                "ip_switch_streak": download_risk["ip_switch_streak"],
-                "max_ip_switch_streak": download_risk["max_ip_switch_streak"],
-                "suspicious": download_risk["suspicious"],
-                "last_download_at": download_risk["last_event_at"],
+                "ip_switch_streak": max(risk["ip_switch_streak"] for risk in download_risks),
+                "max_ip_switch_streak": max(
+                    risk["max_ip_switch_streak"] for risk in download_risks
+                ),
+                "suspicious": any(risk["suspicious"] for risk in download_risks),
+                "last_download_at": max(
+                    (risk["last_event_at"] for risk in download_risks if risk["last_event_at"]),
+                    default=None,
+                ),
             },
             "ip_addresses": sorted(
                 ip_summary.values(),

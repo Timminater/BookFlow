@@ -328,6 +328,7 @@ try:
         ),
         kobo_fulfilment=_apply_manual_kobo_fulfilment,
         retry_candidate=_retry_selected_candidate,
+        user_db=user_db,
     )
     # Catalog bytes are intentionally removed only after the database commit.
     # Resume any durable cleanup outbox entries at startup; individual failures
@@ -947,7 +948,6 @@ if user_db is not None:
                 resolve_auth_mode=_resolve_auth_mode_for_routes,
                 resolve_metadata_book=_resolve_metadata_book_for_library,
                 resolve_file_path=_resolve_library_file_for_serving,
-                resolve_client_ip=get_client_ip,
             )
     except _IMPORT_OPERATIONAL_ERRORS as e:
         logger.warning("Failed to register request routes: %s", e)
@@ -1167,6 +1167,7 @@ if user_db is not None:
             allowed_file_roots=kobo_roots,
             cover_fetcher=lambda cache_id, url: get_image_cache().fetch_and_cache(cache_id, url),
             sync_audit_recorder=user_db.record_kobo_sync,
+            user_db=user_db,
             file_exporter=export_kobo_file if kepub_converter is not None else None,
             discover_service=KoboDiscoverService(_user_db_path),
         )

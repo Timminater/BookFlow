@@ -394,6 +394,7 @@ def test_entitlement_required_for_kobo_desired_state_and_routes(kobo_fixture) ->
     )
     issued = kobo_fixture["tokens"].issue_token(user_id=kobo_fixture["user"]["id"])
     app = Flask(__name__)
+    user_db = UserDB(str(kobo_fixture["db_path"]))
     register_kobo_routes(
         app,
         token_service=kobo_fixture["tokens"],
@@ -401,10 +402,22 @@ def test_entitlement_required_for_kobo_desired_state_and_routes(kobo_fixture) ->
         allowed_file_roots=(kobo_fixture["storage_root"],),
         tls_guard=lambda: True,
         cover_fetcher=lambda _cache_id, _url: (b"sanitized-cover", "image/jpeg"),
+        user_db=user_db,
     )
     client = app.test_client()
+    registration = client.post(f"/api/kobo/{issued.token}/authority/api/Device/v1/RegisterOrUpdate")
+    assert registration.status_code == 200
     metadata = client.get(f"/api/kobo/{issued.token}/v1/books/{kobo_fixture['book_id']}")
-    download = client.get(f"/api/kobo/{issued.token}/v1/files/{kobo_fixture['file_id']}/download")
+    url = f"/api/kobo/{issued.token}/v1/files/{kobo_fixture['file_id']}/download"
+    assert client.head(url).status_code == 200
+    assert (
+        user_db.get_admin_user_audit(kobo_fixture["user"]["id"])["downloads"]["download_count"] == 0
+    )
+    download = client.get(
+        url,
+        headers={"User-Agent": "Kobo eReader"},
+        environ_overrides={"REMOTE_ADDR": "203.0.113.8"},
+    )
     compatibility = client.get(f"/api/kobo/{issued.token}/v1/recommendations")
     cover = client.get(f"/api/kobo/{issued.token}/v1/books/{kobo_fixture['book_id']}/cover")
 
@@ -412,6 +425,15 @@ def test_entitlement_required_for_kobo_desired_state_and_routes(kobo_fixture) ->
     assert metadata.json["File"]["Id"] == kobo_fixture["file_id"]
     assert download.status_code == 200
     assert download.data == b"synthetic kobo ebook"
+    audit = user_db.get_admin_user_audit(kobo_fixture["user"]["id"])["downloads"]
+    assert audit["download_count"] == 1
+    (event,) = audit["recent_downloads"]
+    assert event["channel"] == "kobo"
+    assert event["source_ip"] == "203.0.113.8"
+    assert event["web_session_id"] is None
+    assert event["kobo_registration_id"] == registration.json["DeviceRegistrationId"]
+    assert event["kobo_token_id"] == issued.token_id
+    assert event["user_agent"] == "Kobo eReader"
     assert cover.status_code == 200
     assert cover.data == b"sanitized-cover"
     assert cover.content_type == "image/jpeg"

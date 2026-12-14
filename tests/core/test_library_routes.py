@@ -364,7 +364,9 @@ def test_download_file_serves_exact_history_id(app, user_db, tmp_path):
     assert resp.status_code == 200
     assert resp.data == b"pdf"
     audit = user_db.get_admin_user_audit(alice["id"])
-    delivered = audit["downloads"]["recent_downloads"][0]
+    assert audit["downloads"]["download_count"] == 1
+    (delivered,) = audit["downloads"]["recent_downloads"]
+    assert delivered["channel"] == "web"
     assert delivered["history_id"] == history_ids[1]
     assert delivered["file_name"] == "book.pdf"
     assert delivered["source_ip"] == "127.0.0.1"
