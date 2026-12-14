@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from flask import Flask, Response, jsonify, request, send_file, session
 
+from bookflow.core.file_download_audit import audit_file_download
 from bookflow.core.logger import setup_logger
 from bookflow.core.request_helpers import (
     get_session_db_user_id,
@@ -223,7 +224,6 @@ def register_library_routes(
     resolve_auth_mode: Callable[[], str],
     resolve_metadata_book: Callable[[str, str], dict[str, Any] | None],
     resolve_file_path: Callable[[str], Path] = Path,
-    resolve_client_ip: Callable[[], str] | None = None,
 ) -> None:
     """Register library API routes.
 
@@ -545,29 +545,15 @@ def register_library_routes(
                 book_id=book_id,
             )
         response = send_file(resolved_path, download_name=resolved_path.name, as_attachment=True)
-        if actor.db_user_id > 0:
-            try:
-                user_db.record_file_download(
-                    user_id=actor.db_user_id,
-                    book_id=book_id,
-                    history_id=normalize_positive_int(target.get("id")),
-                    source_ip=(
-                        resolve_client_ip()
-                        if resolve_client_ip is not None
-                        else request.remote_addr or "unknown"
-                    ),
-                    user_agent=request.headers.get("User-Agent"),
-                    file_name=resolved_path.name,
-                    file_format=normalize_optional_text(target.get("format")),
-                )
-            except _OPERATIONAL_ERRORS as exc:
-                # Audit storage must never prevent delivery of an authorized file.
-                logger.warning(
-                    "Failed to record file download audit for user=%s book=%s: %s",
-                    actor.db_user_id,
-                    book_id,
-                    exc,
-                )
+        audit_file_download(
+            user_db,
+            response,
+            user_id=actor.db_user_id,
+            book_id=book_id,
+            history_id=normalize_positive_int(target.get("id")),
+            file_name=resolved_path.name,
+            file_format=normalize_optional_text(target.get("format")),
+        )
         return response
 
     @app.route("/api/library/books/<int:book_id>/downloads/<int:history_id>", methods=["POST"])

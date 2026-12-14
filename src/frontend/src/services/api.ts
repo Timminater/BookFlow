@@ -910,6 +910,10 @@ export interface AdminUserAudit {
       history_id: number | null;
       source_ip: string;
       user_agent: string | null;
+      channel: 'web' | 'kobo';
+      web_session_id: number | null;
+      kobo_registration_id: string | null;
+      kobo_token_id: number | null;
       file_name: string;
       file_format: string | null;
       created_at: string;

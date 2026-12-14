@@ -298,8 +298,8 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
               <h4 className="font-medium">{text('File downloads', 'Bestandsdownloads')}</h4>
               <p className="mt-1 text-xs opacity-60">
                 {text(
-                  'Successful file deliveries are logged. A warning starts after three consecutive IP switches, with no more than 48 hours between switches.',
-                  'Geslaagde bestandsleveringen worden vastgelegd. Na drie opeenvolgende IP-wisselingen binnen telkens 48 uur verschijnt een waarschuwing.',
+                  'A warning starts after three consecutive IP switches on the same channel, with no more than 48 hours between switches.',
+                  'Na drie opeenvolgende IP-wisselingen op hetzelfde kanaal, met telkens maximaal 48 uur ertussen, verschijnt een waarschuwing.',
                 )}
               </p>
             </div>
@@ -360,7 +360,13 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                     <th className="px-3 py-2 font-medium">{text('File', 'Bestand')}</th>
                     <th className="px-3 py-2 font-medium">{text('Format', 'Formaat')}</th>
                     <th className="px-3 py-2 font-medium">{text('IP address', 'IP-adres')}</th>
-                    <th className="px-3 py-2 font-medium">{text('Client', 'Client')}</th>
+                    <th className="px-3 py-2 font-medium">{text('Channel', 'Kanaal')}</th>
+                    <th className="px-3 py-2 font-medium">
+                      {text('Session / registration ID', 'Sessie- / registratie-ID')}
+                    </th>
+                    <th className="px-3 py-2 font-medium">
+                      {text('Browser / client', 'Browser / client')}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-(--border-muted)">
@@ -372,6 +378,18 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                       <td className="px-3 py-2">{item.file_name}</td>
                       <td className="px-3 py-2">{item.file_format || '-'}</td>
                       <td className="px-3 py-2 font-mono whitespace-nowrap">{item.source_ip}</td>
+                      <td className="px-3 py-2">{item.channel === 'kobo' ? 'Kobo' : 'Web'}</td>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap">
+                        {item.channel === 'kobo'
+                          ? (item.kobo_registration_id ??
+                            (item.kobo_token_id != null
+                              ? text(
+                                  `Pairing #${item.kobo_token_id}`,
+                                  `Koppeling #${item.kobo_token_id}`,
+                                )
+                              : '-'))
+                          : (item.web_session_id ?? '-')}
+                      </td>
                       <td className="max-w-72 truncate px-3 py-2" title={item.user_agent || ''}>
                         {item.user_agent || '-'}
                       </td>

@@ -37,6 +37,7 @@ from bookflow.core.catalog_deletion_service import (
 from bookflow.core.catalog_monitor_service import CatalogMonitorError, CatalogMonitorService
 from bookflow.core.catalog_service import CatalogService, CatalogServiceError
 from bookflow.core.durable_jobs import DurableJobService
+from bookflow.core.file_download_audit import audit_file_download
 from bookflow.core.file_store import FileStore, FileStoreError
 from bookflow.core.incorrect_file_service import replace_incorrect_file
 from bookflow.core.kepub_converter import KepubConversionError, validate_epub_container
@@ -60,6 +61,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from bookflow.core.user_db import UserDB
+
 
 @dataclass(frozen=True, slots=True)
 class V1Actor:
@@ -79,6 +82,7 @@ def register_v1_api(
     library_root: str | Path | None = None,
     kobo_fulfilment: Callable[[int, int, int], None] | None = None,
     retry_candidate: Callable[[int], dict[str, int]] | None = None,
+    user_db: UserDB | None = None,
 ) -> None:
     """Register the standalone ``/api/v1`` Blueprint on an application.
 
@@ -1744,7 +1748,7 @@ def register_v1_api(
             return error("file_unavailable", "File is unavailable", 404)
         if not path.is_file():
             return error("file_unavailable", "File is unavailable", 404)
-        return send_file(
+        response = send_file(
             path,
             mimetype=reader_content_type(file_row["file_format"], file_row["mime_type"]),
             as_attachment=True,
@@ -1752,6 +1756,15 @@ def register_v1_api(
             conditional=True,
             etag=True,
         )
+        audit_file_download(
+            user_db,
+            response,
+            user_id=actor.user_id,
+            book_id=book_id,
+            file_name=path.name,
+            file_format=file_row["file_format"],
+        )
+        return response
 
     @blueprint.post("/requests")
     @require_actor()

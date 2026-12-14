@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from flask import Flask
@@ -425,6 +426,65 @@ def test_reader_content_and_file_locator_progress_are_entitlement_scoped(tmp_pat
     )
     denied = other_app.test_client().get(f"/api/v1/library/books/{book_id}/files/{file_id}/content")
     assert denied.status_code == 404
+
+
+def test_web_download_audit_counts_one_transfer_with_web_session(tmp_path: Path) -> None:
+    db_path, user_id, book_id = _database(tmp_path)
+    (tmp_path / "reader.epub").write_bytes(b"0123456789")
+    db = UserDB(str(db_path))
+    with sqlite3.connect(db_path) as conn:
+        file_id = conn.execute(
+            "SELECT id FROM book_files WHERE book_id = ?", (book_id,)
+        ).fetchone()[0]
+    session_key = db.create_web_session(
+        user_id=user_id,
+        auth_source="builtin",
+        source_ip="192.0.2.3",
+        user_agent=None,
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+    )
+    web_session_id = db.get_admin_user_audit(user_id)["authentication"]["sessions"][0]["id"]
+
+    app = Flask(__name__)
+    app.config.update(TESTING=True, SECRET_KEY="test-download-audit")
+    register_v1_api(
+        app,
+        database_path=db_path,
+        resolve_actor=lambda: V1Actor(user_id),
+        resolve_file_path=Path,
+        user_db=db,
+    )
+    client = app.test_client()
+    with client.session_transaction() as browser_session:
+        browser_session["audit_session_key"] = session_key
+
+    url = f"/api/v1/library/books/{book_id}/files/{file_id}/download"
+    assert client.head(url).status_code == 200
+    assert client.get(url.replace("/download", "/content")).status_code == 200
+    assert client.get(f"{url}0").status_code == 404
+    assert db.get_admin_user_audit(user_id)["downloads"]["recent_downloads"] == []
+
+    user_agent = "Mozilla/5.0 Gecko/20100101 Firefox/154.0"
+    first_part = client.get(
+        url,
+        headers={"User-Agent": user_agent, "Range": "bytes=0-4", "X-Forwarded-For": "192.0.2.99"},
+        environ_overrides={"REMOTE_ADDR": "198.51.100.5"},
+    )
+    assert first_part.status_code == 206
+    assert first_part.data == b"01234"
+    remainder = client.get(url, headers={"Range": "bytes=5-"})
+    assert remainder.status_code == 206
+    assert remainder.data == b"56789"
+    assert client.get(url, headers={"If-None-Match": first_part.headers["ETag"]}).status_code == 304
+
+    downloads = db.get_admin_user_audit(user_id)["downloads"]
+    assert downloads["download_count"] == 1
+    (event,) = downloads["recent_downloads"]
+    assert event["channel"] == "web"
+    assert event["source_ip"] == "198.51.100.5"
+    assert event["web_session_id"] == web_session_id
+    assert event["kobo_registration_id"] is None
+    assert event["user_agent"] == user_agent
 
 
 def test_personal_library_search_filters_sort_and_total_are_server_side(tmp_path: Path) -> None:
