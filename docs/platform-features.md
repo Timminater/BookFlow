@@ -94,8 +94,12 @@ revert a prior revision.
 
 The admin operations screen creates consistent SQLite backups plus configuration
 files and a checksummed manifest. Ebook files, caches, logs and temporary files
-are excluded. The default directory is `/config/backups`; seven daily recovery
-points and four older weekly representatives are retained.
+are excluded. The default directory is `/config/backups`. In the Backup centre,
+administrators can set the number of daily recovery points and older weekly
+recovery points. The defaults are seven and four, respectively. Day and week
+boundaries use UTC. Setting both values to zero keeps all backups.
+BookFlow applies the policy to registered backups after the next successful
+backup and preserves archives for staged restores.
 BookFlow schedules a durable daily backup with jitter in addition to manual
 creation. Backup failures can trigger a personal web-push rule.
 

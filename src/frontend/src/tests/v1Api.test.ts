@@ -105,6 +105,26 @@ describe('v1 API client', () => {
     }
   });
 
+  it('saves backup retention as JSON with the mutation guard header', async () => {
+    const originalFetch = globalThis.fetch;
+    const policy = { daily_count: 3, weekly_count: 2 };
+    globalThis.fetch = async (input, init) => {
+      expect(input).toBe('/api/v1/admin/backups/retention');
+      expect(init?.method).toBe('PUT');
+      expect(init?.body).toBe(JSON.stringify(policy));
+      const headers = new Headers(init?.headers);
+      expect(headers.get('Content-Type')).toBe('application/json');
+      expect(headers.get('X-BookFlow-CSRF')).toBe('1');
+      return Response.json(policy);
+    };
+
+    try {
+      await expect(v1Api.saveBackupRetention(policy)).resolves.toEqual(policy);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it('loads the admin maintenance status', async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {

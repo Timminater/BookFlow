@@ -7,6 +7,7 @@ import type {
   V1BookDetail,
   V1BulkLibraryResponse,
   V1Backup,
+  V1BackupRetention,
   V1BestsellerAdminStatus,
   V1CatalogBook,
   V1CatalogBookDetail,
@@ -413,6 +414,13 @@ export const v1Api = {
       body: JSON.stringify({ reason }),
     }),
   backups: (): Promise<V1Page<V1Backup>> => requestV1('/admin/backups?limit=100'),
+  backupRetention: (): Promise<V1BackupRetention> => requestV1('/admin/backups/retention'),
+  saveBackupRetention: (settings: V1BackupRetention): Promise<V1BackupRetention> =>
+    requestV1('/admin/backups/retention', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    }),
   createBackup: (): Promise<V1Backup> => requestV1('/admin/backups', { method: 'POST' }),
   verifyBackup: (id: string): Promise<V1Backup> =>
     requestV1(`/admin/backups/${encodeURIComponent(id)}/verify`, { method: 'POST' }),

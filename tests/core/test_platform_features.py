@@ -1,5 +1,4 @@
 import json
-import os
 import sqlite3
 import zipfile
 from datetime import UTC, datetime, timedelta
@@ -8,6 +7,7 @@ from pathlib import Path
 import pytest
 from flask import Flask
 
+from bookflow.core.backup_routes import register_backup_routes
 from bookflow.core.backup_service import BackupService, apply_staged_restore
 from bookflow.core.catalog_monitor_service import CatalogMonitorService
 from bookflow.core.kobo_pairing import KoboPairingService, PairingError, PairingRateLimitError
@@ -19,6 +19,7 @@ from bookflow.core.metadata_governance import (
 )
 from bookflow.core.monitor_runtime import MonitorRuntime
 from bookflow.core.user_db import UserDB
+from bookflow.core.v1_api import V1Actor
 from bookflow.core.web_push import WebPushService
 from bookflow.core.web_push_events import enqueue_admin_web_push, enqueue_web_push
 from bookflow.core.web_push_routes import register_web_push_routes
@@ -578,25 +579,68 @@ def test_backup_retention_keeps_daily_points_then_weekly_representatives(platfor
     db_path, _user_id, _book_id = platform_db
     backup_dir = tmp_path / "backups"
     service = BackupService(database_path=db_path, config_dir=tmp_path, backup_dir=backup_dir)
-    now = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
-    for day_offset in range(14):
-        for copy in range(2):
-            path = backup_dir / f"bookflow-{day_offset:02d}-{copy}.zip"
-            path.write_bytes(b"backup")
-            stamp = (now - timedelta(days=day_offset, minutes=copy)).timestamp()
-            os.utime(path, (stamp, stamp))
+    now = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    with sqlite3.connect(db_path) as conn:
+        for day_offset in range(42):
+            for copy in range(2):
+                backup_id = f"{day_offset:02d}-{copy}"
+                filename = f"bookflow-{backup_id}.zip"
+                (backup_dir / filename).write_bytes(b"backup")
+                stamp = (now - timedelta(days=day_offset, minutes=copy)).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO backup_records (id, filename, sha256, size_bytes, created_at)
+                    VALUES (?, ?, 'test', 6, ?)
+                    """,
+                    (backup_id, filename, stamp),
+                )
 
     service.apply_retention()
 
-    remaining = list(backup_dir.glob("bookflow-*.zip"))
-    remaining_dates = {
-        datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime("%Y-%m-%d") for path in remaining
-    }
-    assert (
-        len(
-            remaining_dates
-            & {(now - timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(7)}
+    remaining = service.list()
+    assert len(remaining) == 11
+    assert [item["id"] for item in remaining[:7]] == [f"{i:02d}-0" for i in range(7)]
+    older_days = [datetime.fromisoformat(item["created_at"]) for item in remaining[7:]]
+    assert all(day < now - timedelta(days=6) for day in older_days)
+    assert len({day.strftime("%G-%V") for day in older_days}) == 4
+    assert {path.name for path in backup_dir.iterdir()} == {item["filename"] for item in remaining}
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT status FROM backup_records WHERE id = '00-1'").fetchone() == (
+            "deleted",
         )
-        == 7
-    )
-    assert len(remaining) <= 11
+
+
+def test_admin_backup_retention_is_persisted_and_prunes_after_next_backup(platform_db, tmp_path):
+    db_path, user_id, _ = platform_db
+    backup_dir = tmp_path / "backups"
+    service = BackupService(database_path=db_path, config_dir=tmp_path, backup_dir=backup_dir)
+    actor = None
+    app = Flask(__name__)
+    register_backup_routes(app, resolve_actor=lambda: actor, service=service)
+    client = app.test_client()
+    url = "/api/v1/admin/backups/retention"
+    assert client.get(url).status_code == 401
+    actor = V1Actor(user_id)
+    assert client.put(url, json={"daily_count": 1, "weekly_count": 0}).status_code == 403
+    actor = V1Actor(user_id, is_admin=True)
+    assert client.get(url).json == {"daily_count": 7, "weekly_count": 4}
+    for invalid in (-1, 1.5, True, "2", None, 2**53):
+        assert client.put(url, json={"daily_count": invalid, "weekly_count": 0}).status_code == 400
+
+    assert client.put(url, json={"daily_count": 0, "weekly_count": 0}).status_code == 200
+    older = service.create()
+    staged = service.create()
+    service.stage_restore(staged.id)
+    unrelated = backup_dir / "bookflow-uploaded-manually.zip"
+    unrelated.touch()
+    assert len(service.list()) == 2  # 0/0 keeps multiple backups on the same day.
+
+    result = client.put(url, json={"daily_count": 1, "weekly_count": 0})
+    assert result.json == {"daily_count": 1, "weekly_count": 0}
+    reopened = BackupService(database_path=db_path, config_dir=tmp_path, backup_dir=backup_dir)
+    assert reopened.retention_settings().daily_count == 1
+    assert (backup_dir / older.filename).is_file()
+    newest = reopened.create()
+    assert not (backup_dir / older.filename).exists()
+    assert {item["id"] for item in reopened.list()} == {newest.id, staged.id}
+    assert unrelated.is_file()

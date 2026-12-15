@@ -13,10 +13,13 @@ import time
 import zipfile
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+from bookflow.core.logger import setup_logger
+
+logger = setup_logger(__name__)
 _MAGIC = b"SMBK1"
 _EXCLUDED_NAMES = frozenset({"backups", "patcher-cache", "logs", "cache", "tmp"})
 _EBOOK_SUFFIXES = frozenset({".epub", ".kepub", ".mobi", ".azw3", ".pdf"})
@@ -32,6 +35,12 @@ class BackupInfo:
     size_bytes: int
     encrypted: bool
     created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackupRetention:
+    daily_count: int = 7
+    weekly_count: int = 4
 
 
 def _sha256(path: Path) -> str:
@@ -368,7 +377,10 @@ class BackupService:
             created_at=now.isoformat(timespec="seconds"),
         )
         self._record(info, created_by=created_by)
-        self.apply_retention()
+        try:
+            self.apply_retention()
+        except OSError, sqlite3.Error:
+            logger.exception("Could not apply backup retention after creating %s", info.id)
         return info
 
     def _record(self, info: BackupInfo, *, created_by: int | None) -> None:
@@ -505,30 +517,78 @@ class BackupService:
     def download_path(self, backup_id: str) -> Path:
         return self._path(backup_id)
 
+    @staticmethod
+    def _read_retention(conn: sqlite3.Connection) -> BackupRetention:
+        row = conn.execute(
+            "SELECT daily_count, weekly_count FROM backup_retention WHERE id = 1"
+        ).fetchone()
+        return BackupRetention(*row) if row is not None else BackupRetention()
+
+    def retention_settings(self) -> BackupRetention:
+        with self._connect() as conn:
+            return self._read_retention(conn)
+
+    def save_retention_settings(self, *, daily_count: Any, weekly_count: Any) -> BackupRetention:
+        for value in (daily_count, weekly_count):
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 2**53:
+                raise ValueError("Retention counts must be non-negative whole numbers")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO backup_retention (id, daily_count, weekly_count) VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET daily_count = excluded.daily_count,
+                    weekly_count = excluded.weekly_count
+                """,
+                (daily_count, weekly_count),
+            )
+        return BackupRetention(daily_count, weekly_count)
+
     def apply_retention(self) -> None:
-        """Keep seven daily recovery points and four older weekly ones."""
-        entries = sorted(
-            self.backup_dir.glob("bookflow-*"), key=lambda p: p.stat().st_mtime, reverse=True
-        )
-        keep: set[Path] = set()
-        daily_dates: set[str] = set()
-        timestamps = {path: datetime.fromtimestamp(path.stat().st_mtime, UTC) for path in entries}
-        for path in entries:
-            day = timestamps[path].strftime("%Y-%m-%d")
-            if day not in daily_dates and len(daily_dates) < 7:
-                daily_dates.add(day)
-                keep.add(path)
-        weeks: set[str] = set()
-        for path in entries:
-            if path in keep:
-                continue
-            week = timestamps[path].strftime("%G-%V")
-            if week not in weeks and len(weeks) < 4:
-                weeks.add(week)
-                keep.add(path)
-        for path in entries:
-            if path not in keep:
-                path.unlink(missing_ok=True)
+        """Prune registered backups after a successful creation, keeping staged restores."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            policy = self._read_retention(conn)
+            if policy.daily_count == policy.weekly_count == 0:
+                return
+            entries = conn.execute(
+                """
+                SELECT id, filename, DATE(created_at) FROM backup_records
+                WHERE status = 'available' AND DATE(created_at) IS NOT NULL
+                ORDER BY julianday(created_at) DESC, rowid DESC
+                """
+            ).fetchall()
+            daily_dates: set[date] = set()
+            weeks: set[tuple[int, int]] = set()
+            for backup_id, filename, created_date in entries:
+                path = self.backup_dir / filename
+                if (
+                    filename not in {f"bookflow-{backup_id}.zip", f"bookflow-{backup_id}.smbak"}
+                    or path.parent != self.backup_dir
+                    or path.is_symlink()
+                    or not path.is_file()
+                ):
+                    continue
+                day = date.fromisoformat(created_date)
+                if day not in daily_dates and len(daily_dates) < policy.daily_count:
+                    daily_dates.add(day)
+                    continue
+                iso_week = day.isocalendar()
+                week = (iso_week.year, iso_week.week)
+                if (
+                    day not in daily_dates
+                    and week not in weeks
+                    and len(weeks) < policy.weekly_count
+                ):
+                    weeks.add(week)
+                    continue
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.exception("Could not prune backup %s", backup_id)
+                    continue
+                conn.execute(
+                    "UPDATE backup_records SET status = 'deleted' WHERE id = ?", (backup_id,)
+                )
 
     def daily_backup_due(self, now: datetime) -> bool:
         """Return whether today's deterministic jittered automatic backup is due."""
