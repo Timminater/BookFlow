@@ -6,7 +6,7 @@ import sqlite3
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Protocol
 
-from flask import Blueprint, Response, jsonify, send_file
+from flask import Blueprint, Response, jsonify, request, send_file
 
 from bookflow.core.web_push_events import enqueue_admin_web_push
 
@@ -47,6 +47,30 @@ def register_backup_routes(
             return failure
         items = service.list()
         return jsonify({"items": items, "total": len(items)})
+
+    @blueprint.get("/retention")
+    def get_retention() -> tuple[Response, int] | Response:
+        _, failure = admin()
+        if failure:
+            return failure
+        return jsonify(asdict(service.retention_settings()))
+
+    @blueprint.put("/retention")
+    def save_retention() -> tuple[Response, int] | Response:
+        _, failure = admin()
+        if failure:
+            return failure
+        payload = request.get_json(silent=True)
+        if isinstance(payload, dict):
+            try:
+                settings = service.save_retention_settings(
+                    daily_count=payload.get("daily_count"), weekly_count=payload.get("weekly_count")
+                )
+            except ValueError:
+                pass
+            else:
+                return jsonify(asdict(settings))
+        return jsonify({"error": {"code": "invalid_backup_retention"}}), 400
 
     @blueprint.post("")
     def create_backup() -> tuple[Response, int] | Response:

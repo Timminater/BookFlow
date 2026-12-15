@@ -240,6 +240,11 @@ export interface V1PatcherManifest {
   manual_endpoint_suffix?: string;
 }
 
+export interface V1BackupRetention {
+  daily_count: number;
+  weekly_count: number;
+}
+
 export interface V1Backup {
   id: string;
   created_at: string;

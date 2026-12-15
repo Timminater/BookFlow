@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 
+import { BackupRetentionForm } from '../components/settings/BackupRetentionForm';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useDependencyEffect } from '../hooks/useMountEffect';
 import { v1Api } from '../services/v1Api';
@@ -512,6 +513,7 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
             {t('admin.createBackup')}
           </button>
         </div>
+        <BackupRetentionForm />
         <div className="mt-4 divide-y divide-(--border-muted)">
           {backups.length ? (
             backups.map((backup) => (

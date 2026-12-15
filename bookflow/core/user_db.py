@@ -1148,6 +1148,14 @@ ALTER TABLE user_file_download_events ADD COLUMN kobo_registration_id TEXT;
 ALTER TABLE user_file_download_events ADD COLUMN kobo_token_id INTEGER;
 """
 _MIGRATION_034_CHECKSUM = hashlib.sha256(_MIGRATION_034_DEFINITION.encode()).hexdigest()
+_MIGRATION_035_DEFINITION = """
+CREATE TABLE backup_retention (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    daily_count INTEGER NOT NULL CHECK (daily_count >= 0),
+    weekly_count INTEGER NOT NULL CHECK (weekly_count >= 0)
+);
+"""
+_MIGRATION_035_CHECKSUM = hashlib.sha256(_MIGRATION_035_DEFINITION.encode()).hexdigest()
 
 
 def _require_loaded_user(user: dict[str, Any] | None) -> dict[str, Any]:
@@ -1483,6 +1491,12 @@ class UserDB:
                             checksum=_MIGRATION_034_CHECKSUM,
                             apply=self._apply_migration_034,
                         ),
+                        Migration(
+                            version=35,
+                            name="backup-retention-settings",
+                            checksum=_MIGRATION_035_CHECKSUM,
+                            apply=self._apply_migration_035,
+                        ),
                     ),
                 )
                 migrator.migrate()
@@ -1772,6 +1786,10 @@ class UserDB:
     @staticmethod
     def _apply_migration_034(conn: sqlite3.Connection) -> None:
         _execute_sql_script(conn, _MIGRATION_034_DEFINITION)
+
+    @staticmethod
+    def _apply_migration_035(conn: sqlite3.Connection) -> None:
+        _execute_sql_script(conn, _MIGRATION_035_DEFINITION)
 
     @staticmethod
     def _backfill_catalog_phase_one(conn: sqlite3.Connection) -> None:
