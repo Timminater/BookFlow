@@ -68,6 +68,10 @@ def test_patcher_upgrades_existing_pairing_and_can_restore_offline(tmp_path):
     assert config.service_value("oauth_host") == base + "/oauth"
     assert config.service_value("reading_services_host") == base
     assert config.service_value("notebooks") == base + "/api/internal/notebooks"
+    assert config.service_value("UpgradeServiceUrl", section="Services") == (
+        "https://books.example/api/kobo/firmware/check"
+    )
+    assert config.service_value("UpgradeServiceUrl") is None
     patcher.patch(base)
     assert patcher.path.read_bytes() == first
     patcher.restore_official_sync()
@@ -78,6 +82,84 @@ def test_patcher_upgrades_existing_pairing_and_can_restore_offline(tmp_path):
     assert KoboConf(restored).endpoint() == OFFICIAL_KOBO_ENDPOINT
     patcher.restore_backup()
     assert patcher.path.read_bytes() == source
+
+
+def test_firmware_only_preserves_the_existing_pairing_and_other_services(tmp_path):
+    source = (
+        b"[Services]\r\nOther=kept\r\n"
+        b"[OneStoreServices]\r\napi_endpoint=https://books.example:9443/api/kobo/secret\r\n"
+        b"library_sync=https://books.example:9443/api/kobo/secret/v1/library/sync\r\n"
+    )
+    patcher = KoboPatcher(make_device(tmp_path, source))
+    result = patcher.set_firmware_block(enabled=True)
+    assert result is not None
+    assert result.backup_path.read_bytes() == source
+    expected = source.replace(
+        b"[OneStoreServices]",
+        b"UpgradeServiceUrl=https://books.example:9443/api/kobo/firmware/check\r\n[OneStoreServices]",
+    )
+    assert patcher.path.read_bytes() == expected
+    backups = patcher.available_backups()
+    assert patcher.set_firmware_block(enabled=True) is None
+    assert patcher.available_backups() == backups
+    assert patcher.path.read_bytes() == expected
+    patcher.set_firmware_block(enabled=False)
+    assert patcher.path.read_bytes() == source
+
+
+def test_repair_updates_firmware_host_and_preserves_backup(tmp_path):
+    source = b"[OneStoreServices]\napi_endpoint=https://old.example/api/kobo/first"
+    patcher = KoboPatcher(make_device(tmp_path, source))
+    patcher.set_firmware_block(enabled=True)
+    assert patcher.path.read_bytes() == (
+        source + b"\n[Services]\nUpgradeServiceUrl=https://old.example/api/kobo/firmware/check\n"
+    )
+    patcher.patch("https://new.example/api/kobo/second")
+    assert b"old.example" not in patcher.path.read_bytes()
+    assert b"UpgradeServiceUrl=https://new.example/api/kobo/firmware/check" in patcher.path.read_bytes()
+    patcher.restore_backup()
+    assert patcher.path.read_bytes() == source
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        b"[Services]\nUpgradeServiceUrl=a\nUpgradeServiceUrl=b\n",
+        b"[Services]\n[services]\n",
+    ],
+)
+def test_ambiguous_firmware_config_is_never_written(tmp_path, extra):
+    source = b"[OneStoreServices]\napi_endpoint=https://books.example/api/kobo/abc\n" + extra
+    patcher = KoboPatcher(make_device(tmp_path, source))
+    with pytest.raises(PatchError, match="Multiple"):
+        patcher.set_firmware_block(enabled=True)
+    assert patcher.path.read_bytes() == source
+    assert not patcher.available_backups()
+
+
+def test_restore_official_preserves_unrelated_upgrade_service(tmp_path):
+    custom = b"[Services]\nUpgradeServiceUrl=https://custom.example/check\n"
+    patcher = KoboPatcher(make_device(tmp_path, b"[OneStoreServices]\napi_endpoint=old\n" + custom))
+    patcher.restore_official_sync()
+    assert patcher.path.read_bytes().endswith(custom)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://storeapi.kobo.com",
+        "https://user:secret@books.example/api/kobo/token",
+        "https://books.example/api/kobo/",
+        "https://books.example/api/kobo/token/other",
+    ],
+)
+def test_firmware_only_requires_an_existing_bookflow_endpoint(tmp_path, endpoint):
+    source = f"[OneStoreServices]\napi_endpoint={endpoint}\n".encode()
+    patcher = KoboPatcher(make_device(tmp_path, source))
+    with pytest.raises(PatchError, match="BookFlow"):
+        patcher.set_firmware_block(enabled=True)
+    assert patcher.path.read_bytes() == source
+    assert not patcher.available_backups()
 
 
 def test_duplicate_registration_endpoint_leaves_reader_unchanged(tmp_path):

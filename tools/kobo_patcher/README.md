@@ -11,6 +11,12 @@ The patcher only identifies a mounted volume as a Kobo when all of these existin
 
 It configures `api_endpoint`, `authorize_endpoint`, `oauth_host`, `reading_services_host` and `notebooks` under `[OneStoreServices]`. It rejects ambiguous sections and service lines. Before a patch, the original is preserved once as `Kobo eReader.conf.bookflow-original.backup`, and every mutating action creates another timestamped backup. Writes are staged and verified on the same volume before replacing the configuration.
 
+New pairings also set `[Services]` → `UpgradeServiceUrl` to the server's public
+`/api/kobo/firmware/check` route. Deploy the matching server first. Existing
+readers can enable or remove this override offline under **Firmware-updates
+beheren of Kobo herstellen** without rotating tokens. This affects manual
+and security updates using the same service. See [limits and verification](../../docs/kobo.md#firmware-updates).
+
 `Restore from BookFlow backup` works offline. `Restore official Kobo sync` also works without a backup. It resets the API endpoint to `https://storeapi.kobo.com` and clears BookFlow service overrides so the firmware can use its defaults again.
 
 If a write and its automatic rollback both fail, leave the Kobo connected. The

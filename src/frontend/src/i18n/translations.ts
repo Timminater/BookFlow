@@ -468,6 +468,14 @@ const en = {
   'reader.soon': 'soon',
   'reader.patcherNote':
     'The patcher can restore an original configuration backup, or restore only the official Kobo sync without a backup.',
+  'reader.firmwareTitle': 'Kobo firmware updates',
+  'reader.firmwareHelp':
+    'The patcher blocks standard Wi-Fi firmware checks for new pairings. Already paired? Connect your Kobo over USB once and choose “Firmware-updates beheren of Kobo herstellen” → “Firmware-updates blokkeren” in the Windows app. No new pairing is needed.',
+  'reader.firmwareLimits':
+    'This also affects manual checks and security updates. It cannot stop pending installs or checks that bypass BookFlow. You can lift the block in the same menu.',
+  'reader.firmwareManual': 'Configure the block manually',
+  'reader.firmwareInstructions':
+    'Back up .kobo/Kobo/Kobo eReader.conf. Find or create [Services] and add or replace the line below in that section. Save, eject safely and restart your reader.',
   'reader.webPush': 'Web push',
   'reader.webPushHelp': 'Notifications for monitors, requests and available books.',
   'reader.enablePush': 'Enable notifications',
@@ -1421,6 +1429,14 @@ const nl: Record<TranslationKey, string> = {
   'reader.soon': 'binnenkort',
   'reader.patcherNote':
     'De patcher kan een originele configuratieback-up herstellen of zonder back-up alleen de officiële Kobo-sync terugzetten.',
+  'reader.firmwareTitle': 'Firmware-updates van Kobo',
+  'reader.firmwareHelp':
+    'Bij nieuwe koppelingen blokkeert de patcher de normale firmwarecontrole via wifi. Al gekoppeld? Sluit je Kobo één keer aan via USB en kies in de Windows-app “Firmware-updates beheren of Kobo herstellen” → “Firmware-updates blokkeren”. Je hoeft niet opnieuw te koppelen.',
+  'reader.firmwareLimits':
+    'Dit geldt ook voor handmatige controles en beveiligingsupdates. Al gedownloade updates en controles buiten BookFlow blijven mogelijk. Je kunt de blokkade in hetzelfde menu opheffen.',
+  'reader.firmwareManual': 'Blokkade handmatig instellen',
+  'reader.firmwareInstructions':
+    'Maak een reservekopie van .kobo/Kobo/Kobo eReader.conf. Zoek of maak de sectie [Services] en voeg daar de onderstaande regel toe of vervang de bestaande regel. Sla op, werp de Kobo veilig uit en start hem opnieuw op.',
   'reader.webPush': 'Web-push',
   'reader.webPushHelp': 'Meldingen voor monitoren, aanvragen en beschikbare boeken.',
   'reader.enablePush': 'Meldingen inschakelen',
