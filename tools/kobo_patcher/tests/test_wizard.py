@@ -9,6 +9,58 @@ from kobo_patcher.service import PatchError
 from kobo_patcher.workflow import pair_and_patch
 
 
+@pytest.fixture(scope="module")
+def tk_root():
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows/Tk wizard test")
+def test_existing_reader_can_toggle_firmware_block_without_login(tmp_path, monkeypatch, tk_root):
+    from tkinter import ttk
+
+    from kobo_patcher import app
+
+    device = KoboDevice(tmp_path, "Kobo", "6.1", None, None)
+    device.config_path.parent.mkdir(parents=True)
+    source = b"[OneStoreServices]\napi_endpoint=https://books.example/api/kobo/secret\n[Services]\n"
+    device.config_path.write_bytes(source)
+    monkeypatch.setattr(app.WindowsVolumeScanner, "scan", lambda _: [device])
+    monkeypatch.setattr(app.messagebox, "askyesno", lambda *_: True)
+    window = app.tk.Toplevel(tk_root)
+    window.withdraw()
+    wizard = app.KoboPatcherApp(window)
+
+    def click(label):
+        button = next(
+            w for w in wizard.body.winfo_children()
+            if isinstance(w, ttk.Button) and w.cget("text") == label
+        )
+        button.invoke()
+        deadline = time.monotonic() + 3
+        while wizard.busy and time.monotonic() < deadline:
+            window.update()
+            time.sleep(0.01)
+        assert not wizard.busy
+
+    try:
+        click("Firmware-updates beheren of Kobo herstellen")
+        click("Firmware- en herstelopties openen")
+        click("Firmware-updates blokkeren")
+        assert device.config_path.read_bytes() == (
+            source + b"UpgradeServiceUrl=https://books.example/api/kobo/firmware/check\n"
+        )
+        click("Blokkade van firmware-updates opheffen")
+        assert device.config_path.read_bytes() == source
+        assert wizard.account is None
+    finally:
+        window.destroy()
+
+
 def test_pairing_write_failure_revokes_new_token(tmp_path, monkeypatch):
     from kobo_patcher import workflow
     calls = []
@@ -33,13 +85,13 @@ def test_pairing_write_failure_revokes_new_token(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows/Tk wizard test")
-def test_wizard_requires_login_and_device_selection_and_reaches_finish(tmp_path, monkeypatch):
+def test_wizard_requires_login_and_device_selection_and_reaches_finish(tmp_path, monkeypatch, tk_root):
     import tkinter as tk
     from tkinter import ttk
     from kobo_patcher import app
     device = KoboDevice(tmp_path, "Kobo Glo", "4.38.23684", "N613", "123…")
     monkeypatch.setattr(app.WindowsVolumeScanner, "scan", lambda _: [device, device])
-    root = tk.Tk()
+    root = tk.Toplevel(tk_root)
     root.withdraw()
     wizard = app.KoboPatcherApp(root)
     def pump():

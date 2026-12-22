@@ -12,7 +12,8 @@ and Tk, so users do not need to install a runtime.
 2. Connect the Kobo via USB, choose **Connect** on the reader, and select the
    intended reader. If several devices are attached, selection is mandatory.
 3. Review the account, server and device, then confirm. The wizard makes a
-   configuration backup, creates the account's Kobo token, writes the five service URLs,
+   configuration backup, creates the account's Kobo token, writes the five service URLs
+   and the firmware check setting,
    updates cached resources that still reference the old BookFlow token
    and verifies the result. A failed write attempts rollback and revokes the new
    token. BookFlow currently permits one active reader token per user: a new
@@ -49,7 +50,46 @@ to return to the exact previous service settings.
 BookFlow issues its own device identity and short-lived access tokens. The
 personal URL authenticates registration, renewal and library requests. Signing
 out ends the device session. Revoking the pairing in BookFlow also disables
-re-registration with that URL. BookFlow leaves firmware update settings alone.
+re-registration with that URL.
+
+## Firmware updates
+
+Deploy the matching server first. Check that `GET /api/kobo/firmware/check`
+on the reader's HTTPS host returns HTTP 200 and JSON with `UpgradeType` set
+to `0` and no download URL. This public route returns a fixed response,
+including for preview requests. It uses no library token or serial number
+in the URL and makes no upstream request.
+
+The Windows patcher directs standard firmware checks to this route when
+pairing a reader. A server update or a library sync alone cannot change
+the separate device setting on an already paired reader.
+
+1. Connect the reader over USB and choose **Connect**.
+2. In the updated patcher choose **Firmware-updates beheren of Kobo herstellen**,
+   select the device, then choose **Firmware-updates blokkeren**.
+   This works offline and preserves the existing pairing and library.
+3. Eject safely, disconnect and restart. At the next firmware check, verify
+   that the proxy sees a successful request to `/api/kobo/firmware/check`.
+   Check **Sync now** separately. A successful book sync alone does not
+   confirm that the reader used the firmware route.
+
+For manual setup, back up the config and add or replace the following key
+under **[Services]**. Use the public BookFlow origin and keep the existing
+`[OneStoreServices]` section intact. Reader settings shows a copyable line.
+
+```ini
+[Services]
+UpgradeServiceUrl=https://books.example.org/api/kobo/firmware/check
+```
+
+This affects automatic and manual checks that use this setting, including
+security updates. Use **Blokkade van firmware-updates opheffen** to resume
+normal checks while retaining BookFlow. Restoring official sync also removes
+the BookFlow override. Restore a backup to recover a custom URL exactly.
+
+This cannot cancel downloaded packages, disable USB installations or control
+alternate services such as the sideloaded-mode fallback. It does not change
+beta enrollment. Confirm behavior on the target firmware before a wider rollout.
 
 ## Docker and Unraid
 

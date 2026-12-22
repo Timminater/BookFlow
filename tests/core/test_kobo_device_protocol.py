@@ -51,6 +51,21 @@ def _reader(fixture, guard=None, cover_fetcher=None, file_exporter=None):
     return app.test_client(), f"/api/kobo/{token.token}"
 
 
+def test_firmware_check_is_static_even_for_preview_devices(kobo_fixture, main_module):
+    client, base = _reader(kobo_fixture, guard=main_module.enforce_browser_mutation_origin)
+    for headers in ({}, {"X-Kobo-Accept-Preview": "true"}):
+        response = client.get("/api/kobo/firmware/check", headers=headers)
+        assert response.status_code == 200
+        assert response.json == {
+            "UpgradeType": 0,
+            "UpgradeURL": None,
+            "ReleaseNoteURL": None,
+            "Data": None,
+        }
+    assert client.get("/api/kobo/firmware/v1/library/sync").status_code == 401
+    assert client.get(base + "/v1/library/sync").status_code == 200
+
+
 def test_bookflow_only_manual_sync_session_lifecycle(kobo_fixture, main_module):
     client, base = _reader(kobo_fixture, guard=main_module.enforce_browser_mutation_origin)
     resources = client.get(base + "/v1/initialization").json["Resources"]

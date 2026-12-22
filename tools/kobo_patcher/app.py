@@ -89,7 +89,7 @@ class KoboPatcherApp(ttk.Frame):
                 entry.bind("<Return>", lambda _: self.login())
         self._button("Inloggen en verder", self.login, 8)
         self._button("Externe login? Gebruik een koppelcode", self._code_page, 9)
-        self._button("Kobo herstellen zonder inloggen", self._restore_page, 10)
+        self._button("Firmware-updates beheren of Kobo herstellen", self._restore_page, 10)
 
     def login(self) -> None:
         if self.busy:
@@ -178,7 +178,7 @@ class KoboPatcherApp(ttk.Frame):
         self._label("Controleer je koppeling", 0, title=True)
         self._label(f"BookFlow: {urlsplit(origin).netloc}\nAccount: {name}\nKobo: {self._device_label(self.selected)}", 1)
         self._label("We maken eerst een reservekopie van de configuratie. Daarna stellen we deze Kobo in voor jouw BookFlow-boeken. Bestaande boeken blijven staan.", 2)
-        self._label("De officiële Kobo Store- en OverDrive-synchronisatie verandert hierdoor. Een bestaande BookFlow-koppeling van dit account wordt vervangen. Je kunt de oorspronkelijke configuratie later herstellen.", 3)
+        self._label("De officiële Kobo Store- en OverDrive-synchronisatie verandert. Een eerdere koppeling van dit account wordt vervangen. BookFlow blokkeert ook de normale wifi-controle op firmware, inclusief handmatige controles en beveiligingsupdates. Dit kun je later terugdraaien.", 3)
         self._button("Koppelen en Kobo instellen", self.patch, 4)
         self._button("Terug naar Kobo kiezen", lambda: self._show(1), 5)
 
@@ -219,23 +219,49 @@ class KoboPatcherApp(ttk.Frame):
 
     def _restore_page(self) -> None:
         self._show(1)
-        self.next_button.configure(text="Herstelopties openen", command=self._restore_options)
+        self.step_var.set("Firmware-updates en herstel  ·  Kobo kiezen")
+        self.next_button.configure(text="Firmware- en herstelopties openen", command=self._restore_options)
 
     def _restore_options(self) -> None:
         if self.selected is None:
             return
         self._clear_page()
-        self._label("Kobo herstellen", 0, title=True)
-        self._label(self._device_label(self.selected), 1)
+        self.step_var.set("Firmware-updates en herstel  ·  " + self._device_label(self.selected))
+        self._label("Bestaande BookFlow-koppeling behouden", 0, title=True)
+        self._button("Firmware-updates blokkeren", lambda: self._firmware(True), 1)
+        self._button("Blokkade van firmware-updates opheffen", lambda: self._firmware(False), 2)
+        self._label("Kobo herstellen", 3, title=True)
         backups = KoboPatcher(self.selected).available_backups()
         self.backup_box = ttk.Combobox(self.body, values=[str(path) for path in backups], state="readonly", width=65)
-        self.backup_box.grid(row=2, column=0, sticky="ew")
+        self.backup_box.grid(row=4, column=0, sticky="ew")
         if backups:
             self.backup_box.current(0)
-        self._button("Gekozen reservekopie terugzetten", self.restore_backup, 3)
-        self._button("Officiële Kobo-sync herstellen", self.restore_official, 4)
-        self._button("Veilig uitwerpen", self.eject, 5)
-        self._button("Terug", lambda: self._show(0), 6)
+        self._button("Gekozen reservekopie terugzetten", self.restore_backup, 5)
+        self._button("Officiële Kobo-sync herstellen", self.restore_official, 6)
+        self._button("Veilig uitwerpen", self.eject, 7)
+        self._button("Terug", lambda: self._show(0), 8)
+
+    def _firmware(self, enabled: bool) -> None:
+        if self.busy or self.selected is None:
+            return
+        device = self.selected
+        question = (
+            "De normale wifi-controle loopt voortaan via BookFlow. Ook handmatige controles en "
+            "beveiligingsupdates vallen hieronder. Al gedownloade updates kunnen nog installeren. "
+            "Gebruik deze optie alleen als je server de firmwareblokkade ondersteunt. Doorgaan?"
+            if enabled else "Wil je de BookFlow-blokkade opheffen? Kobo kan dan weer updates aanbieden."
+        )
+        if messagebox.askyesno("Firmware-updates", question):
+            def done(result):
+                self._restore_options()
+                if result is None:
+                    self.status_var.set("De BookFlow-instelling staat al zo. Er is niets gewijzigd.")
+                    return
+                action = "ingesteld" if enabled else "opgeheven"
+                self.status_var.set(f"Blokkade {action}. Werp de Kobo veilig uit en start hem opnieuw op.")
+
+            self._run(lambda: KoboPatcher(device).set_firmware_block(enabled=enabled),
+                      done, "Instelling opslaan en controleren…")
 
     def restore_backup(self) -> None:
         if self.selected is None or not self.backup_box.get():

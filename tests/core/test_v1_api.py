@@ -534,6 +534,7 @@ def test_openapi_and_admin_access_use_consistent_contract(client) -> None:
     assert spec.status_code == 200
     assert spec.json["openapi"] == "3.1.0"
     assert "/api/kobo/{token}/v1/initialization" in spec.json["paths"]
+    assert "security" not in spec.json["paths"]["/api/kobo/firmware/check"]["get"]
     assert "/api/kobo/{token}/v1/library/sync" in spec.json["paths"]
     for path_item in spec.json["paths"].values():
         for method, operation in path_item.items():

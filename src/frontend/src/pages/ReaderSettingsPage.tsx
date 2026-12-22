@@ -37,6 +37,7 @@ export const ReaderSettingsPage = ({
   showNotifications = true,
 }: ReaderSettingsPageProps) => {
   const { language, t } = useLanguage();
+  const firmwareSetting = `UpgradeServiceUrl=${absoluteUrl('/api/kobo/firmware/check')}`;
   const text = (nl: string, en: string) => (language === 'nl' ? nl : en);
   const pushLabels: Record<string, string> = {
     'monitor.discovery': t('reader.eventMonitor'),
@@ -223,6 +224,28 @@ export const ReaderSettingsPage = ({
             </p>
           )}
           <p className="mt-4 text-xs opacity-60">{t('reader.patcherNote')}</p>
+
+          <section className="mt-6 border-t border-(--border-muted) pt-5">
+            <h3 className="font-medium">{t('reader.firmwareTitle')}</h3>
+            <p className="mt-2 text-sm leading-6">{t('reader.firmwareHelp')}</p>
+            <p className="mt-2 text-sm opacity-75">{t('reader.firmwareLimits')}</p>
+            <details className="mt-3 text-sm">
+              <summary className="cursor-pointer">{t('reader.firmwareManual')}</summary>
+              <p className="mt-2 leading-6">{t('reader.firmwareInstructions')}</p>
+              <div className="mt-2 flex gap-2">
+                <code className="min-w-0 flex-1 overflow-x-auto rounded bg-(--bg-soft) px-3 py-2 whitespace-nowrap">
+                  {firmwareSetting}
+                </code>
+                <button
+                  type="button"
+                  className="rounded border border-(--border-muted) px-3"
+                  onClick={() => void copy(firmwareSetting)}
+                >
+                  {t('reader.copy')}
+                </button>
+              </div>
+            </details>
+          </section>
 
           <section className="mt-6 border-t border-(--border-muted) pt-5">
             <h3 className="font-medium">{t('reader.manualConfiguration')}</h3>

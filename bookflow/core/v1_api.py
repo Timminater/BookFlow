@@ -428,6 +428,9 @@ def register_v1_api(
                 "/api/v1/users/me/kobo-pairing-code": {
                     "post": {"summary": "Create a one-time Kobo pairing code"}
                 },
+                "/api/kobo/firmware/check": {
+                    "get": {"summary": "Report no available firmware upgrade to a configured Kobo"}
+                },
                 "/api/kobo/pair/claim": {"post": {"summary": "Claim a one-time pairing code"}},
                 "/api/kobo/pair/complete": {
                     "post": {"summary": "Complete pairing and issue a Kobo token"}
@@ -546,6 +549,7 @@ def register_v1_api(
             "tokenId",
         }
         anonymous_paths = {
+            "/api/kobo/firmware/check",
             "/api/kobo/pair/claim",
             "/api/kobo/pair/complete",
             "/api/kobo/pair/session",

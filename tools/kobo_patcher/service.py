@@ -13,12 +13,14 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .conf import BOOKFLOW_SERVICE_PATHS, OFFICIAL_KOBO_ENDPOINT, ConfError, KoboConf
+from .pairing import origin_is_allowed
 
 if TYPE_CHECKING:
     from .device import KoboDevice
 
 ORIGINAL_BACKUP_SUFFIX = ".bookflow-original.backup"
 TIMESTAMP_BACKUP_MARKER = ".bookflow-"
+FIRMWARE_PATH = "/api/kobo/firmware/check"
 
 
 class PatchError(RuntimeError):
@@ -34,6 +36,37 @@ class PatchResult:
 
 def _sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def _firmware_url(endpoint: str) -> str:
+    parsed = urlsplit(endpoint)
+    token = parsed.path.removeprefix("/api/kobo/").rstrip("/")
+    if (
+        not origin_is_allowed(endpoint)
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path.startswith("/api/kobo/")
+        or not token
+        or "/" in token
+    ):
+        raise PatchError("Geen geldige BookFlow-koppeling gevonden op deze Kobo.")
+    # Never include the library token or Nickel's serial number placeholders.
+    return f"{parsed.scheme}://{parsed.netloc}{FIRMWARE_PATH}"
+
+
+def _configure_firmware(document: KoboConf, url: str | None) -> bytes:
+    # UpgradeCheckCommand reads [Services], independently of OneStoreServices.
+    key = "UpgradeServiceUrl"
+    if url is None:
+        existing = document.service_value(key, section="Services")
+        if not existing or urlsplit(existing).path != FIRMWARE_PATH:
+            return document.to_bytes()
+    document.set_service(key, url, section="Services", create_section=True)
+    updated = document.to_bytes()
+    if KoboConf(updated).service_value(key, section="Services") != url:
+        raise PatchError("Firmware setting verification failed")
+    return updated
 
 
 class KoboPatcher:
@@ -188,13 +221,32 @@ class KoboPatcher:
                 )
             for key, value in settings.items():
                 document.set_service(key, value, create_section=restore_official)
-            updated = document.to_bytes()
+            updated = _configure_firmware(
+                document, None if restore_official else _firmware_url(endpoint)
+            )
             verified = KoboConf.from_bytes(updated)
             if any(verified.service_value(key) != value for key, value in settings.items()):
                 raise PatchError("Endpoint verification failed")
         except ValueError as exc:
             raise PatchError(str(exc)) from exc
         return old, updated
+
+    def set_firmware_block(self, *, enabled: bool) -> PatchResult | None:
+        """Change only the update check for an existing pairing, entirely offline."""
+        old = self._read_current()
+        document = KoboConf(old)
+        try:
+            endpoint = document.endpoint() or ""
+            url = _firmware_url(endpoint)
+            updated = _configure_firmware(document, url if enabled else None)
+        except ValueError as exc:
+            raise PatchError(str(exc)) from exc
+        if updated == old:
+            return None
+        self._ensure_original_backup(old)
+        backup = self._timestamp_backup(old, "pre-firmware")
+        self._atomic_replace(updated, old)
+        return PatchResult(self.path, backup, endpoint)
 
     def patch(self, endpoint: str) -> PatchResult:
         if not endpoint.startswith(("https://", "http://")):

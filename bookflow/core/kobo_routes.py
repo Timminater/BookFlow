@@ -158,6 +158,15 @@ def register_kobo_routes(
         except OSError, RuntimeError, TypeError, ValueError:
             app.logger.exception("Unable to persist Kobo sync audit event")
 
+    @blueprint.get("/firmware/check")
+    def firmware_check() -> Response | tuple[Response, int]:
+        """Nickel checks firmware separately from the account and library."""
+        if not tls_guard():
+            return jsonify({"code": "tls_required", "message": "TLS is required"}), 400
+        # A fixed public answer works before registration and after token rotation.
+        # Never request an upgrade from Kobo or return a download location.
+        return jsonify({"UpgradeType": 0, "UpgradeURL": None, "ReleaseNoteURL": None, "Data": None})
+
     @blueprint.get("/<token>/v1/initialization")
     @blueprint.get("/<token>")
     def initialization(token: str) -> tuple[Response, int] | Response:

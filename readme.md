@@ -234,6 +234,11 @@ library sync. The patcher saves a recoverable backup before configuring the
 reader. For existing readers switching to BookFlow-only sync, apply the new
 patcher or update the service URLs using the [Kobo setup instructions](docs/kobo.md).
 
+New Windows pairings also direct standard Wi-Fi firmware checks to BookFlow,
+which reports no upgrade. Existing readers need a [one-time USB change](docs/kobo.md#firmware-updates)
+without re-pairing. This also suppresses manual checks using that service and
+security updates. Use the same patcher menu to restore checks.
+
 Official images bundle and verify `kepubify` for both supported architectures.
 Derived KEPUB files are cached by source checksum, converter version, and
 options hash, validated before publication, and linked to their source EPUB.

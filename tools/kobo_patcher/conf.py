@@ -78,15 +78,15 @@ class KoboConf:
             return line[:-1], line[-1:]
         return line, ""
 
-    def _sections(self) -> list[tuple[int, int]]:
+    def _sections(self, section: str = "OneStoreServices") -> list[tuple[int, int]]:
         sections: list[tuple[int, int]] = []
         for index, line in enumerate(self._lines):
             body, _ = self._without_newline(line)
             match = _SECTION.match(body)
-            if match and match.group(1).strip().casefold() == "onestoreservices":
+            if match and match.group(1).strip().casefold() == section.casefold():
                 sections.append((index, -1))
         if len(sections) > 1:
-            raise ConfError("Multiple [OneStoreServices] sections found; refusing to guess")
+            raise ConfError(f"Multiple [{section}] sections found; refusing to guess")
         if not sections:
             return []
         start = sections[0][0]
@@ -101,10 +101,10 @@ class KoboConf:
     def endpoint(self) -> str | None:
         return self.service_value("api_endpoint")
 
-    def _setting(self, key: str) -> tuple[int, re.Match[str]] | None:
+    def _setting(self, key: str, section: str) -> tuple[int, re.Match[str]] | None:
         pattern = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)(.*?)(\s*(?:[;#].*)?)$", re.I)
         matches = []
-        for start, end in self._sections():
+        for start, end in self._sections(section):
             for index in range(start + 1, end):
                 body, _ = self._without_newline(self._lines[index])
                 match = pattern.match(body)
@@ -114,8 +114,8 @@ class KoboConf:
             raise ConfError(f"Multiple active {key} values found; refusing to guess")
         return matches[0] if matches else None
 
-    def service_value(self, key: str) -> str | None:
-        setting = self._setting(key)
+    def service_value(self, key: str, *, section: str = "OneStoreServices") -> str | None:
+        setting = self._setting(key, section)
         return setting[1].group(2).strip() if setting else None
 
     def cached_resource_paths(self, base: str) -> dict[str, str]:
@@ -134,20 +134,23 @@ class KoboConf:
     def set_endpoint(self, endpoint: str, *, create_section: bool = True) -> None:
         self.set_service("api_endpoint", endpoint, create_section=create_section)
 
-    def set_service(self, key: str, value: str | None, *, create_section: bool = False) -> None:
+    def set_service(
+        self, key: str, value: str | None, *, create_section: bool = False,
+        section: str = "OneStoreServices",
+    ) -> None:
         if value is not None and (not value or "\r" in value or "\n" in value):
             raise ConfError("Endpoint must be one non-empty line")
-        sections = self._sections()
+        sections = self._sections(section)
         newline = self._newline()
         if not sections:
             if value is None:
                 return
             if not create_section:
-                raise ConfError("[OneStoreServices] is missing")
+                raise ConfError(f"[{section}] is missing")
             if self._lines and not self._lines[-1].endswith(("\n", "\r")):
                 self._lines[-1] += newline
-            self._lines.append(f"[OneStoreServices]{newline}")
-        setting = self._setting(key)
+            self._lines.append(f"[{section}]{newline}")
+        setting = self._setting(key, section)
         if setting:
             index, match = setting
             if value is None:
@@ -156,7 +159,7 @@ class KoboConf:
                 _, ending = self._without_newline(self._lines[index])
                 self._lines[index] = f"{match.group(1)}{value}{match.group(3)}{ending}"
         elif value is not None:
-            _, end = self._sections()[0]
+            _, end = self._sections(section)[0]
             if not self._lines[end - 1].endswith(("\n", "\r")):
                 self._lines[end - 1] += newline
             self._lines.insert(end, f"{key}={value}{newline}")
