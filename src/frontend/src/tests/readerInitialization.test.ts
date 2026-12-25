@@ -88,6 +88,60 @@ describe('reader initialization', () => {
     ]);
   });
 
+  it('keeps the visible page when it contains the saved Kobo sentence', async () => {
+    const page = { value: 'epubcfi(/6/38[chap]!/4/2,/1:9,/1:30)', progression: 0.41 };
+    const goTo = vi.fn();
+    const adapter = adapterWithLocator(page, goTo);
+    vi.spyOn(adapter, 'getLocator').mockReturnValue(page);
+    const saved = { value: 'epubcfi(/6/38!/4/2/1:15)', progression: 0.43 };
+
+    expect(await restoreReaderLocator(adapter, saved)).toEqual(page);
+    expect(goTo).toHaveBeenCalledTimes(1);
+    expect(goTo).toHaveBeenCalledWith(saved.value);
+  });
+
+  it('does not send the start of the opening page back as a new reading position', async () => {
+    const page = { value: 'epubcfi(/6/38!/4/2,/1:9,/1:30)', progression: 0.41 };
+    const saved = { value: 'epubcfi(/6/38!/4/2/1:15)', progression: 0.43 };
+    const next = { value: 'epubcfi(/6/38!/4/2,/1:30,/1:56)', progression: 0.45 };
+    const adapter = adapterWithLocator(page, vi.fn());
+    vi.spyOn(adapter, 'getLocator').mockReturnValue(page);
+    vi.spyOn(adapter, 'subscribe').mockImplementation((listener) => {
+      listener(page);
+      listener(next);
+      listener(page);
+      return () => undefined;
+    });
+    const published: ReaderLocator[] = [];
+    await initializeReaderAdapter({
+      adapter,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      container: {} as HTMLElement,
+      file,
+      initialLocator: saved,
+      preferences,
+      isDisposed: () => false,
+      onLocator: (locator) => published.push(locator),
+    });
+    expect(published).toEqual([saved, next, page]);
+  });
+
+  it.each([
+    'epubcfi(/6/38!/4/2/1:8)',
+    'epubcfi(/6/38!/4/2/1:31)',
+    'epubcfi(/6/40!/4/2/1:15)',
+    'epubcfi(/6/38!/4/2/1:bad)',
+  ])('falls back when the visible page cannot confirm %s', async (value) => {
+    const page = { value: 'epubcfi(/6/38[chap]!/4/2,/1:9,/1:30)', progression: 0.41 };
+    const goTo = vi.fn();
+    const adapter = adapterWithLocator(page, goTo);
+    vi.spyOn(adapter, 'getLocator').mockReturnValueOnce(page);
+
+    await restoreReaderLocator(adapter, { value, progression: 0.43 });
+
+    expect(goTo).toHaveBeenNthCalledWith(2, 'fraction:0.43');
+  });
+
   it('falls back to the saved percentage when an exact locator is not confirmed', async () => {
     const goTo = vi.fn(async (_value: string): Promise<void> => undefined);
     let current: ReaderLocator = { value: 'epubcfi(/6/2)', progression: 0 };

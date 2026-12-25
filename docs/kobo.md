@@ -201,6 +201,18 @@ original library EPUB and its file ID remain unchanged. Readers which already
 downloaded the old EPUB may need to remove its local download and download the
 book again to obtain sentence markers; do not delete their library entitlement.
 
+BookFlow recognizes named HTML characters such as `&nbsp;` in older XHTML
+chapters without modifying either file or fetching an external DTD. A malformed
+chapter no longer prevents position mapping in other chapters. The web reader
+keeps the page that contains the saved Kobo sentence, even if the page starts
+at a slightly different percentage.
+
+For older progress records with only a percentage, the web reader can recover
+the sentence if BookFlow still has the matching Kobo bookmark and a single
+eligible EPUB and KEPUB pair from that time. This lookup leaves saved progress
+unchanged. If the edition or bookmark cannot be verified, the reader uses the
+percentage.
+
 Temporary converter output must end in `.kepub.epub`: kepubify treats a plain
 `.tmp.epub` output as a copy operation. The conversion cache contract is versioned
 to bypass older unchanged-EPUB results without deleting the original files.

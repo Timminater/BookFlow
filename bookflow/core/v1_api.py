@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from flask import Blueprint, Flask, Response, g, jsonify, request, send_file
 
+from bookflow.core import kobo_positions
 from bookflow.core.attempt_service import (
     CandidateRetryConflictError,
     CandidateRetryNotFoundError,
@@ -1339,6 +1340,65 @@ def register_v1_api(
         except ValueError as exc:
             return error("invalid_pagination", str(exc), 400)
 
+    def recover_kobo_locator(progress: dict[str, Any]) -> None:
+        """Recover a previously unmappable Kobo bookmark for this response only."""
+        if (
+            resolve_file_path is None
+            or progress["source"] != "kobo"
+            or progress["locator_json"] is not None
+            or progress["file_id"] is not None
+            or not progress["active"]
+        ):
+            return
+        # Older versions lost the file link when conversion failed. Only use
+        # an unambiguous, still entitled pair that predates this exact bookmark.
+        with connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT src.id, src.storage_path AS original, dst.storage_path AS exported,
+                       json_extract(s.state_json, '$.CurrentBookmark.Location.Source') AS href,
+                       json_extract(s.state_json, '$.CurrentBookmark.Location.Value') AS marker
+                FROM kobo_reading_states s
+                JOIN user_kobo_books k USING (user_id, book_id)
+                JOIN book_files src ON src.id = k.file_id AND src.book_id = k.book_id
+                JOIN kepub_conversion_cache cc ON cc.source_file_id = src.id
+                    AND cc.source_sha256 = src.sha256
+                JOIN book_files dst ON dst.id = cc.output_file_id
+                    AND dst.derived_from_file_id = src.id AND dst.book_id = k.book_id
+                JOIN user_file_entitlements a ON a.user_id = k.user_id AND a.file_id = src.id
+                JOIN user_file_entitlements b ON b.user_id = k.user_id AND b.file_id = dst.id
+                WHERE k.user_id = :user_id AND k.book_id = :book_id AND k.desired_state = 'active'
+                  AND src.import_status = 'imported' AND dst.import_status = 'imported'
+                  AND julianday(k.updated_at) <= julianday(:reader_updated_at)
+                  AND julianday(cc.created_at) <= julianday(:reader_updated_at)
+                  AND json_valid(s.state_json)
+                  AND json_extract(s.state_json, '$.CurrentBookmark.Location.Type') = 'KoboSpan'
+                  AND json_extract(s.state_json, '$.CurrentBookmark.ProgressPercent') = :progress
+                  AND julianday(coalesce(json_extract(s.state_json, '$.CurrentBookmark.LastModified'),
+                                         json_extract(s.state_json, '$.LastModified')))
+                      = julianday(:reader_updated_at)
+                LIMIT 2
+                """,
+                progress,
+            ).fetchall()
+        if len(rows) != 1:
+            return
+        row = rows[0]
+        try:
+            cfi = kobo_positions.from_kobo(
+                resolve_file_path(row["original"]),
+                resolve_file_path(row["exported"]),
+                str(row["href"]),
+                str(row["marker"]),
+            )
+        except OSError, ValueError, PathSecurityError:
+            return
+        if cfi:
+            progress["file_id"] = row["id"]
+            progress["locator_json"] = json.dumps(
+                {"value": cfi, "progression": progress["progress"] / 100}
+            )
+
     @blueprint.get("/users/me/reading-progress/<int:book_id>")
     @require_actor()
     def get_reading_progress(book_id: int) -> Response | tuple[Response, int]:
@@ -1346,6 +1406,7 @@ def register_v1_api(
         progress = catalog_service.get_progress(user_id=actor.user_id, book_id=book_id)
         if progress is None:
             return error("progress_not_found", "Reading progress not found", 404)
+        recover_kobo_locator(progress)
         return jsonify({"progress": serialize_reader_progress(progress)})
 
     @blueprint.route("/users/me/reading-progress/<int:book_id>", methods=["PATCH", "PUT"])
