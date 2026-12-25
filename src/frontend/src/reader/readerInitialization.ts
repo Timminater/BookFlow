@@ -97,6 +97,17 @@ export const initializeReaderAdapter = async ({
   await restoreReaderLocator(adapter, initialLocator);
   if (isDisposed()) return null;
   const current = adapter.getLocator();
+  // Publishing the page range on open would sync its first sentence back to
+  // the Kobo. Keep the saved point until the reader actually changes pages.
+  if (current && initialLocator && visibleCfiContains(initialLocator.value, current.value)) {
+    onLocator({ ...current, value: initialLocator.value, progression: initialLocator.progression });
+    let onOpeningPage = true;
+    return adapter.subscribe((next) => {
+      if (onOpeningPage && next.value === current.value) return;
+      onOpeningPage = false;
+      onLocator(next);
+    });
+  }
   if (current) onLocator(current);
   return adapter.subscribe(onLocator);
 };

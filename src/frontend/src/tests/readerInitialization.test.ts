@@ -100,6 +100,32 @@ describe('reader initialization', () => {
     expect(goTo).toHaveBeenCalledWith(saved.value);
   });
 
+  it('does not send the start of the opening page back as a new reading position', async () => {
+    const page = { value: 'epubcfi(/6/38!/4/2,/1:9,/1:30)', progression: 0.41 };
+    const saved = { value: 'epubcfi(/6/38!/4/2/1:15)', progression: 0.43 };
+    const next = { value: 'epubcfi(/6/38!/4/2,/1:30,/1:56)', progression: 0.45 };
+    const adapter = adapterWithLocator(page, vi.fn());
+    vi.spyOn(adapter, 'getLocator').mockReturnValue(page);
+    vi.spyOn(adapter, 'subscribe').mockImplementation((listener) => {
+      listener(page);
+      listener(next);
+      listener(page);
+      return () => undefined;
+    });
+    const published: ReaderLocator[] = [];
+    await initializeReaderAdapter({
+      adapter,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      container: {} as HTMLElement,
+      file,
+      initialLocator: saved,
+      preferences,
+      isDisposed: () => false,
+      onLocator: (locator) => published.push(locator),
+    });
+    expect(published).toEqual([saved, next, page]);
+  });
+
   it.each([
     'epubcfi(/6/38!/4/2/1:8)',
     'epubcfi(/6/38!/4/2/1:31)',
