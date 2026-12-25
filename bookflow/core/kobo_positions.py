@@ -10,6 +10,7 @@ import posixpath
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from html.entities import html5
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 from xml.etree.ElementTree import Element, ParseError
@@ -71,10 +72,41 @@ def _chapter(root: Element, href: str, package_path: str) -> Chapter:
     return Chapter(href, package_path, "".join(chunks), tuple(positions), tuple(markers))
 
 
-def _xml(archive: ZipFile, name: str) -> Element:
+# Consume unfinished literal regions once, even in malformed chapters.
+_HTML_REFERENCE = re.compile(
+    rb"<!\[CDATA\[.*?(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)|<\?.*?(?:\?>|\Z)"
+    rb"|&([A-Za-z][A-Za-z0-9]{1,31};)",
+    re.DOTALL,
+)
+
+
+def _xml_reference(match: re.Match[bytes]) -> bytes:
+    # Leave literal regions, XML escapes and unrecognized names untouched.
+    name = match[1]
+    if not name or name in (b"amp;", b"apos;", b"gt;", b"lt;", b"quot;"):
+        return match[0]
+    value = html5.get(name.decode("ascii"))
+    if value is None:
+        return match[0]
+    # Numeric references cannot turn an escaped quote or angle bracket into markup.
+    return "".join(f"&#{ord(char)};" for char in value).encode("ascii")
+
+
+def _xml(archive: ZipFile, name: str, *, xhtml: bool = False) -> Element:
     if archive.getinfo(name).file_size > 10 * 1024 * 1024:
         raise ValueError("EPUB document exceeds position indexing limit")
-    return fromstring(archive.read(name))
+    data = archive.read(name)
+    try:
+        return fromstring(data)
+    except ParseError:
+        # Older XHTML books rely on named characters from an external DTD.
+        # Retry with a fixed local vocabulary, never loading the DTD itself.
+        if not xhtml or b"&" not in data:
+            raise
+        normalized = _HTML_REFERENCE.sub(_xml_reference, data)
+        if normalized == data:
+            raise
+        return fromstring(normalized)
 
 
 @lru_cache(maxsize=16)
@@ -102,9 +134,12 @@ def _index(path: str, size: int, modified: int) -> tuple[Chapter, ...]:
         for index, item in enumerate(spine):
             href = unquote(manifest[item.attrib["idref"]].split("#", 1)[0])
             member = posixpath.normpath(posixpath.join(posixpath.dirname(package_name), href))
-            chapters.append(
-                _chapter(_xml(archive, member), member, f"/{spine_step}/{2 * (index + 1)}")
-            )
+            try:
+                root = _xml(archive, member, xhtml=True)
+            except ParseError:
+                # Keep the original spine index even if a different chapter is unreadable.
+                continue
+            chapters.append(_chapter(root, member, f"/{spine_step}/{2 * (index + 1)}"))
         return tuple(chapters)
 
 
@@ -175,6 +210,8 @@ def to_kobo(source: Path, exported: Path, cfi: str) -> dict[str, object] | None:
 def from_kobo(source: Path, exported: Path, href: str, marker: str) -> str | None:
     """Resolve a Kobo sentence marker to a CFI in the unmodified web EPUB."""
     try:
+        # Nickel also stores the start of a sentence with an explicit zero offset.
+        marker = marker.removesuffix(":0")
         chapter = next((item for item in _chapters(exported) if item.href == unquote(href)), None)
         if chapter is None:
             return None

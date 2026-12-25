@@ -1,3 +1,5 @@
+import { collapse, compare, isCFI } from 'foliate-js/epubcfi.js';
+
 import type { ReaderAdapter, ReaderFile, ReaderLocator, ReaderPreferences } from './types';
 
 const clampProgression = (progression: number): number => Math.max(0, Math.min(1, progression));
@@ -8,13 +10,28 @@ const fractionFromLocator = (value: string): number | null => {
   return Number.isFinite(fraction) ? clampProgression(fraction) : null;
 };
 
+// A Kobo sentence maps to a point, but Foliate reports the whole visible page.
+const visibleCfiContains = (point: string, visible: string): boolean => {
+  if (!isCFI.test(point) || !isCFI.test(visible) || !/:\d+\)$/.test(point)) return false;
+  try {
+    // Foliate's parser tolerates malformed offsets. Only trust a round-tripping point.
+    if (collapse(point) !== point) return false;
+    const start = collapse(visible);
+    const end = collapse(visible, true);
+    return compare(start, end) < 0 && compare(start, point) <= 0 && compare(point, end) <= 0;
+  } catch {
+    return false;
+  }
+};
+
 const locatorMatches = (requested: ReaderLocator, current: ReaderLocator | null): boolean => {
   if (!current) return false;
   const requestedFraction = fractionFromLocator(requested.value);
   if (requestedFraction !== null) {
     return Math.abs(current.progression - requestedFraction) < 0.01;
   }
-  return Boolean(requested.value) && current.value === requested.value;
+  if (requested.value && current.value === requested.value) return true;
+  return visibleCfiContains(requested.value, current.value);
 };
 
 /**

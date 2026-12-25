@@ -24,6 +24,7 @@ from bookflow.core.kobo_pairing_routes import register_kobo_pairing_routes
 from bookflow.core.kobo_protocol import book_uuid
 from bookflow.core.kobo_routes import register_kobo_routes
 from bookflow.core.kobo_services import TokenService
+from bookflow.core.v1_api import V1Actor, register_v1_api
 
 from .test_auth_api import main_module as main_module
 from .test_kobo_positions import write_epub
@@ -134,10 +135,11 @@ def test_bookflow_only_manual_sync_session_lifecycle(kobo_fixture, main_module):
     assert client.get(base + "/v1/library/sync").status_code == 401
 
 
-def test_exported_download_and_bidirectional_sentence_position(kobo_fixture):
+@pytest.mark.parametrize("space", [" ", "&nbsp;"])
+def test_exported_download_and_bidirectional_sentence_position(kobo_fixture, space):
     original = kobo_fixture["storage_root"] / "book.epub"
     exported = kobo_fixture["storage_root"] / "converted.kepub.epub"
-    write_epub(original, "<p>First. Second.</p>")
+    write_epub(original, f"<p>First.{space}Second.</p>")
     write_epub(
         exported, '<p><span id="kobo.1.1">First. </span><span id="kobo.1.2">Second.</span></p>'
     )
@@ -198,6 +200,74 @@ def test_exported_download_and_bidirectional_sentence_position(kobo_fixture):
     assert state["file_id"] == kobo_fixture["file_id"]
     assert json.loads(state["locator_json"])["value"] == "epubcfi(/6/2!/4/2/1:0)"
     assert original.read_bytes() != exported.read_bytes()
+
+
+def test_web_reader_recovers_legacy_kobo_marker_without_rewriting_progress(kobo_fixture):
+    source = kobo_fixture["storage_root"] / "book.epub"
+    exported = kobo_fixture["storage_root"] / "converted.kepub.epub"
+    write_epub(source, "<p>First.&nbsp;Second.</p>")
+    write_epub(
+        exported, '<p><span id="kobo.1.1">First. </span><span id="kobo.1.2">Second.</span></p>'
+    )
+    user_id = kobo_fixture["user"]["id"]
+    book_id, file_id = kobo_fixture["book_id"], kobo_fixture["file_id"]
+    sync = kobo_fixture["sync"]
+    sync.set_book(user_id=user_id, book_id=book_id, file_id=file_id)
+    with sqlite3.connect(kobo_fixture["db_path"]) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO user_library(user_id,book_id) VALUES (?,?)", (user_id, book_id)
+        )
+        converted_id = conn.execute(
+            """INSERT INTO book_files(book_id,storage_path,file_format,size_bytes,sha256,
+                   import_status,derived_from_file_id) VALUES (?,?,'kepub',?,?,'imported',?)""",
+            (book_id, str(exported), exported.stat().st_size, "b" * 64, file_id),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO user_file_entitlements(user_id,file_id) VALUES (?,?)",
+            (user_id, converted_id),
+        )
+        conn.execute(
+            """INSERT INTO kepub_conversion_cache VALUES (?, 'test', ?, ?, ?, '2024-01-01')""",
+            ("a" * 64, "c" * 64, file_id, converted_id),
+        )
+        conn.execute("UPDATE user_kobo_books SET updated_at='2024-01-02'")
+    sync.set_reading_state(
+        user_id=user_id,
+        book_id=book_id,
+        progress=44,
+        device_state={
+            "CurrentBookmark": {
+                "ProgressPercent": 44,
+                "LastModified": "2025-01-01T00:00:00.000Z",
+                "Location": {
+                    "Source": "OEBPS/Text/chapter.xhtml",
+                    "Type": "KoboSpan",
+                    "Value": "kobo.1.2",
+                },
+            }
+        },
+    )
+    before = sync.get_reading_state(user_id=user_id, book_id=book_id)
+    app = Flask(__name__)
+    register_v1_api(
+        app,
+        database_path=kobo_fixture["db_path"],
+        resolve_actor=lambda: V1Actor(user_id),
+        resolve_file_path=Path,
+    )
+    client = app.test_client()
+    url = f"/api/v1/users/me/reading-progress/{book_id}"
+    progress = client.get(url).json["progress"]
+    assert progress["file_id"] == file_id
+    assert progress["locator"] == {"value": "epubcfi(/6/2!/4/2/1:7)", "progression": 0.44}
+    assert sync.get_reading_state(user_id=user_id, book_id=book_id) == before
+    with sqlite3.connect(kobo_fixture["db_path"]) as conn:
+        conn.execute("UPDATE user_kobo_books SET updated_at='2025-01-02'")
+    assert not client.get(url).json["progress"].get("locator")
+    with sqlite3.connect(kobo_fixture["db_path"]) as conn:
+        conn.execute("UPDATE user_kobo_books SET updated_at='2024-01-02'")
+        conn.execute("DELETE FROM user_file_entitlements WHERE file_id=?", (converted_id,))
+    assert not client.get(url).json["progress"].get("locator")
 
 
 @pytest.mark.parametrize("valid", [True, False])
