@@ -1,7 +1,10 @@
+import { useRef } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 
 import bookFlowMark from '../assets/bookflow-mark-white.png';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useDependencyEffect } from '../hooks/useMountEffect';
 
 interface LibraryNavigationProps {
   isOpen: boolean;
@@ -34,19 +37,47 @@ export const LibraryNavigation = ({
 }: LibraryNavigationProps) => {
   const { t } = useLanguage();
   const location = useLocation();
+  const desktop = useMediaQuery('(min-width: 64rem)');
+  const menu = useRef<HTMLElement>(null);
+  useDependencyEffect(() => {
+    if (!isOpen || desktop || !menu.current) return undefined;
+    const opener = document.activeElement;
+    const panel = menu.current;
+    panel.querySelector('button')?.focus();
+    const handleKey = (event: KeyboardEvent) => {
+      if (desktop || !isOpen) return;
+      if (event.key === 'Escape') onClose();
+      if (event.key !== 'Tab') return;
+      const items = panel.querySelectorAll<HTMLElement>('button, a[href]');
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.target === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    };
+    panel.addEventListener('keydown', handleKey);
+    return () => {
+      panel.removeEventListener('keydown', handleKey);
+      if (opener instanceof HTMLElement) opener.focus();
+    };
+  }, [isOpen, desktop]);
   return (
     <>
       <button
         type="button"
         aria-label={t('nav.close')}
-        className={`fixed inset-0 z-35 bg-slate-950/70 backdrop-blur-sm transition-opacity lg:hidden ${
+        className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm transition-opacity lg:hidden ${
           isOpen ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
         onClick={onClose}
         tabIndex={-1}
       />
       <aside
-        className={`bookflow-sidebar fixed top-0 bottom-0 left-0 z-40 flex w-64 flex-col border-r border-white/8 px-3 pb-4 text-white shadow-2xl transition-transform lg:translate-x-0 lg:shadow-none ${
+        id="library-navigation"
+        ref={menu}
+        inert={!desktop && !isOpen}
+        className={`bookflow-sidebar fixed top-0 bottom-0 left-0 z-50 flex w-64 flex-col border-r border-white/8 px-3 pb-4 text-white shadow-2xl transition-transform lg:translate-x-0 lg:shadow-none ${
           isOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
         aria-label={t('nav.primary')}
@@ -56,6 +87,14 @@ export const LibraryNavigation = ({
             <img src={bookFlowMark} alt="" aria-hidden="true" className="h-8 w-8 object-contain" />
           </div>
           <div className="text-lg font-bold tracking-tight">BookFlow</div>
+          <button
+            type="button"
+            className="ml-auto rounded-lg p-2 text-xl lg:hidden"
+            onClick={onClose}
+            aria-label={t('nav.close')}
+          >
+            ×
+          </button>
         </div>
 
         <nav className="scrollbar-hide flex-1 space-y-1 overflow-y-auto pt-3">

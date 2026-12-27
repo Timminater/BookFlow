@@ -218,8 +218,20 @@ def test_metadata_report_apply_and_revert_preserve_history(platform_db):
     assert len(service.history(book_id=book_id)) == 2
 
 
-def test_push_event_producers_are_durable_and_idempotent(platform_db):
+def _enable_push(db_path, user_id, monkeypatch):
+    monkeypatch.setattr("bookflow.core.web_push_events.push_configured", lambda: True)
+    WebPushService(str(db_path)).subscribe(
+        user_id=user_id,
+        endpoint="https://push.example/device",
+        device_label="Reader",
+        p256dh="device",
+        auth="private",
+    )
+
+
+def test_push_event_producers_are_durable_and_idempotent(platform_db, monkeypatch):
     db_path, user_id, book_id = platform_db
+    _enable_push(db_path, user_id, monkeypatch)
     service = MetadataGovernanceService(str(db_path))
     report = service.report(
         user_id=user_id, book_id=book_id, fields=["title"], explanation="Wrong title"
@@ -248,10 +260,11 @@ def test_push_event_producers_are_durable_and_idempotent(platform_db):
     assert event_types.count("request.status") == 1
 
 
-def test_backup_error_producer_targets_all_active_admins(platform_db):
+def test_backup_error_producer_targets_all_active_admins(platform_db, monkeypatch):
     db_path, _user_id, _book_id = platform_db
     users = UserDB(str(db_path))
-    users.create_user("admin", role="admin")
+    admin = users.create_user("admin", role="admin")
+    _enable_push(db_path, admin["id"], monkeypatch)
     assert (
         enqueue_admin_web_push(
             str(db_path),

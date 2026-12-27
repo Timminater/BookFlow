@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'path';
 
@@ -16,14 +17,15 @@ const precacheBuildAssets = (): Plugin => ({
       .map((entry) => entry.fileName)
       .filter(
         (fileName) =>
-          fileName.startsWith('assets/') && (fileName.endsWith('.js') || fileName.endsWith('.css')),
+          fileName.startsWith('assets/') && (fileName.endsWith('.js') || fileName.endsWith('.mjs') || fileName.endsWith('.css') || fileName.endsWith('.ttf') || fileName.endsWith('.woff2')),
       );
     const outputDirectory = outputOptions.dir ?? path.dirname(outputOptions.file ?? 'dist');
     const workerPath = path.join(outputDirectory, 'service-worker.js');
     const worker = await readFile(workerPath, 'utf8');
     await writeFile(
       workerPath,
-      worker.replace('__BOOKFLOW_PRECACHE__', JSON.stringify(assets)),
+      worker.replace('__BOOKFLOW_PRECACHE__', JSON.stringify(assets))
+        .replace('__BOOKFLOW_BUILD__', createHash('sha256').update(worker).update(JSON.stringify(assets)).digest('hex').slice(0, 16)),
       'utf8',
     );
   },

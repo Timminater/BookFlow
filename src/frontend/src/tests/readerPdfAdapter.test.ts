@@ -81,5 +81,10 @@ describe('PDF reader position', () => {
     });
     adapter.close();
     expect(destroy).toHaveBeenCalledOnce();
+    const cached = await createPdfAdapter();
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    await cached.open(container as unknown as HTMLElement, { ...file, content: new Blob(['pdf']) });
+    expect(getDocument).toHaveBeenLastCalledWith({ data: new TextEncoder().encode('pdf') });
+    cached.close();
   });
 });

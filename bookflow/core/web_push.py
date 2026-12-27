@@ -224,10 +224,18 @@ class WebPushService:
             )
         return cursor.rowcount == 1
 
-    def deliver(self, *, user_id: int, event_type: str, payload: dict[str, Any]) -> int:
+    def deliver(
+        self,
+        *,
+        user_id: int,
+        event_type: str,
+        payload: dict[str, Any],
+        subscription_id: int | None = None,
+        event_id: str | None = None,
+    ) -> int:
         """Send an event and retire endpoints returning 404/410."""
         if self._transport is None:
-            raise RuntimeError("Web-push transport is not configured")
+            return 0
         with self._connect() as conn:
             rule = conn.execute(
                 "SELECT enabled, filters_json FROM notification_rules WHERE user_id = ? AND event_type = ?",
@@ -244,10 +252,12 @@ class WebPushService:
                     return 0
             subscriptions = conn.execute(
                 """
-                SELECT id, endpoint, p256dh, auth_secret FROM push_subscriptions
-                WHERE user_id = ? AND revoked_at IS NULL
+                SELECT id, endpoint, p256dh, auth_secret FROM push_subscriptions s
+                WHERE user_id = ? AND revoked_at IS NULL AND (? IS NULL OR id=?)
+                AND NOT EXISTS (SELECT 1 FROM push_receipts r WHERE r.subscription_id=s.id AND r.event_id=?)
+                ORDER BY id
                 """,
-                (user_id,),
+                (user_id, subscription_id, subscription_id, event_id),
             ).fetchall()
             sent = 0
             for subscription in subscriptions:
@@ -270,10 +280,17 @@ class WebPushService:
                         "UPDATE push_subscriptions SET last_success_at = ? WHERE id = ?",
                         (datetime.now(UTC).isoformat(timespec="seconds"), int(subscription["id"])),
                     )
+                    if event_id:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO push_receipts(subscription_id,event_id) VALUES(?,?)",
+                            (subscription["id"], event_id),
+                        )
                 else:
                     # Let the durable worker retry transport/server failures.
                     # Only explicit gone endpoints are terminal and retired.
                     raise RuntimeError(f"Web-push delivery returned HTTP {status}")
+                # Persist each success before another network operation.
+                conn.commit()
         return sent
 
 

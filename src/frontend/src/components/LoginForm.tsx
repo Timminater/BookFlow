@@ -272,7 +272,21 @@ export const LoginForm = ({
     }
   };
 
-  const displayError = oidcError || error;
+  const invalid = error?.match(/^Invalid username or password\.(?: (\d+) attempts remaining\.)?$/i);
+  const locked = error?.match(/^Account (?:temporarily )?locked .*Try again in (\d+) minutes\.$/i);
+  let localizedError = error;
+  if (error === 'Login failed') localizedError = t('login.failure');
+  if (error === 'Local authentication is disabled') localizedError = t('login.disabled');
+  if (locked)
+    localizedError =
+      Number(locked[1]) > 0 ? t('login.lockedFor', { minutes: locked[1] }) : t('login.locked');
+  const displayError =
+    oidcError ||
+    (invalid
+      ? [t('login.invalid'), invalid[1] && t('login.remaining', { count: invalid[1] })]
+          .filter(Boolean)
+          .join(' ')
+      : localizedError);
 
   return (
     <div>

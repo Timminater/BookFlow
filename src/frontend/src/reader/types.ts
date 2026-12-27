@@ -11,6 +11,7 @@ export interface ReaderFile {
   author?: string | null;
   format: string;
   contentUrl: string;
+  content?: Blob;
   /** Value supplied by the API when the file changed. */
   etag?: string | null;
 }
@@ -23,6 +24,8 @@ export interface ReaderTocItem {
 }
 
 export interface ReaderLocator {
+  /** Reflow or resize only. No user action to persist. */
+  presentationOnly?: boolean;
   /** Time of the reading action, used to reconcile local and server positions. */
   updatedAt?: string;
   /** EPUB CFI for reflowable books, page number for fixed-layout books. */
@@ -33,7 +36,13 @@ export interface ReaderLocator {
   totalPages?: number;
 }
 
+export interface ReaderCheckpoint extends ReaderLocator {
+  source: string;
+}
+
 export interface ReaderProgress extends ReaderLocator {
+  source?: string;
+  previousPositions?: ReaderCheckpoint[];
   completed: boolean;
   updatedAt?: string;
   /** File to which a server-side locator belongs, when known. */
@@ -58,7 +67,19 @@ export const defaultReaderPreferences: ReaderPreferences = {
   spread: 'single',
 };
 
+export interface ReaderSearchHit {
+  cfi: string;
+  section: string;
+  excerpt: { pre: string; match: string; post: string };
+}
+
 export interface ReaderAdapter {
+  search?: (
+    query: string,
+    signal: AbortSignal,
+    onSection: (hits: ReaderSearchHit[]) => void,
+  ) => Promise<boolean>;
+  clearSearch?: () => void;
   readonly kind: ReaderKind;
   open(container: HTMLElement, file: ReaderFile): Promise<void>;
   close(): void;

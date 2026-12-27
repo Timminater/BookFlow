@@ -8,7 +8,12 @@ import { v1Api } from '../services/v1Api';
 import type { V1AdminRequest, V1RequestProcess, V1UserRequest } from '../types/v1';
 import { createIdempotencyKey } from '../utils/idempotencyKey';
 import { InteractiveSearchModal } from './InteractiveSearchModal';
-import { canManageRequestProcess, requesterName, requesterSummary } from './requestsPresentation';
+import {
+  canManageRequestProcess,
+  requestStatusLabel,
+  requesterName,
+  requesterSummary,
+} from './requestsPresentation';
 import { SearchIssues } from './SearchIssues';
 
 interface RequestsPageProps {
@@ -23,12 +28,7 @@ const errorMessage = (caught: unknown): string =>
 /** Book-centric request list. Admin actions operate on the shared request process. */
 export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
   const { t } = useLanguage();
-  const statusLabel = (state: string) => {
-    if (state === 'waiting_for_release') return t('requests.waiting');
-    if (state === 'needs_attention') return t('requests.attention');
-    if (state === 'searching') return t('interactiveSearch.status.running');
-    return state;
-  };
+  const statusLabel = (state: string) => requestStatusLabel(state, t);
   const [searchParams] = useSearchParams();
   const requestIdValue = Number(searchParams.get('requestId'));
   const requestedRequestId =
@@ -74,7 +74,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
     if (!target) {
       if (focusedRequestId.current !== requestedRequestId) {
         focusedRequestId.current = requestedRequestId;
-        onShowToast(`Request #${requestedRequestId} was not found.`, 'error');
+        onShowToast(t('requestList.notFound', { id: requestedRequestId }), 'error');
       }
       return;
     }
@@ -102,8 +102,9 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
   };
   const rejectRequest = (requestId: number) => {
     // oxlint-disable-next-line no-alert -- optional reviewer notes belong on the rejection audit.
-    const note = window.prompt('Optional rejection note') ?? undefined;
-    void action(() => v1Api.rejectRequest(requestId, note), 'Request rejected');
+    const note = window.prompt(t('requestList.rejectReason'));
+    if (note === null) return;
+    void action(() => v1Api.rejectRequest(requestId, note || undefined), t('requestList.rejected'));
   };
 
   const visible = requests.filter((request) =>
@@ -117,34 +118,34 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
     <section className="pb-16">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-semibold text-(--text)">Requests</h1>
+          <h1 className="text-3xl font-semibold text-(--text)">{t('activity.requests')}</h1>
           <p className="mt-2 text-sm opacity-65">
-            {isAdmin
-              ? 'Approve requests and manage their shared request process.'
-              : 'Track your book requests and cancel them until they are fulfilled.'}
+            {isAdmin ? t('requestList.adminIntro') : t('requestList.readerIntro')}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            className="rounded-md border border-(--border-muted) px-3 py-2 text-sm"
+            className="rounded-md border border-(--border-muted) px-3 py-2 text-sm aria-pressed:bg-(--hover-surface) aria-pressed:font-semibold"
+            aria-pressed={!history}
             onClick={() => setHistory(false)}
           >
-            Active
+            {t('requestList.active')}
           </button>
           <button
             type="button"
-            className="rounded-md border border-(--border-muted) px-3 py-2 text-sm"
+            className="rounded-md border border-(--border-muted) px-3 py-2 text-sm aria-pressed:bg-(--hover-surface) aria-pressed:font-semibold"
+            aria-pressed={history}
             onClick={() => setHistory(true)}
           >
-            History
+            {t('requestList.history')}
           </button>
           <button
             type="button"
-            className="rounded-md border border-(--border-muted) px-3 py-2 text-sm"
+            className="rounded-md border border-(--border-muted) px-3 py-2 text-sm aria-pressed:bg-(--hover-surface) aria-pressed:font-semibold"
             onClick={() => void load()}
           >
-            Refresh
+            {t('requestList.refresh')}
           </button>
         </div>
       </div>
@@ -154,7 +155,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
         </p>
       )}
       {loading ? (
-        <p className="mt-8 text-sm opacity-65">Loading requests…</p>
+        <p className="mt-8 text-sm opacity-65">{t('common.loading')}</p>
       ) : (
         [...groups.entries()].map(([bookId, group]) => {
           const first = group[0];
@@ -174,7 +175,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                 }
               }}
               tabIndex={-1}
-              className={`mt-5 rounded-xl border p-4 outline-none ${
+              className={`mt-5 rounded-xl border p-4 wrap-anywhere outline-none ${
                 requestedRequestId !== null && group.some((item) => item.id === requestedRequestId)
                   ? 'border-violet-500 ring-2 ring-violet-500/35'
                   : 'border-(--border-muted)'
@@ -187,7 +188,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                       to={`/catalog/${bookId}`}
                       className="transition hover:text-violet-600 hover:underline dark:hover:text-violet-300"
                     >
-                      {title || `Book #${bookId}`}
+                      {title || t('requestList.bookId', { id: bookId })}
                     </Link>
                   </h2>
                   {'book_author' in first && first.book_author && (
@@ -200,8 +201,9 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                           requestedByCount: t('requests.requestedByCount'),
                           unknownRequester: t('requests.unknownRequester'),
                         })
-                      : `${group.length} requester${group.length === 1 ? '' : 's'}`}{' '}
-                    · profile {first.profile_name ?? 'Default'}
+                      : t('requestList.myRequest')}{' '}
+                    · {t('requestList.profile')}{' '}
+                    {first.profile_name ?? t('catalogDetail.requestDefault')}
                   </p>
                 </div>
                 <span className="rounded-full bg-(--bg-soft) px-3 py-1 text-xs font-medium">
@@ -227,7 +229,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                   (first.status === 'pending_approval' || first.status === 'approved') && (
                     <button
                       type="button"
-                      className="rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-700"
+                      className="rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-800 focus-visible:outline-2 focus-visible:outline-offset-2 dark:text-red-200"
                       onClick={() =>
                         void action(
                           () => v1Api.cancelRequest(first.id, createIdempotencyKey()),
@@ -235,7 +237,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                         )
                       }
                     >
-                      Cancel request
+                      {t('requestList.cancel')}
                     </button>
                   )}
                 {isAdmin && first.status === 'pending_approval' && (
@@ -244,20 +246,17 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                       type="button"
                       className="rounded bg-violet-600 px-3 py-1.5 text-xs font-medium text-white"
                       onClick={() =>
-                        void action(
-                          () => v1Api.approveRequest(first.id),
-                          'All requests for this book were approved',
-                        )
+                        void action(() => v1Api.approveRequest(first.id), t('requestList.approved'))
                       }
                     >
-                      Approve book
+                      {t('requestList.approve')}
                     </button>
                     <button
                       type="button"
-                      className="rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-700"
+                      className="rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-800 focus-visible:outline-2 focus-visible:outline-offset-2 dark:text-red-200"
                       onClick={() => rejectRequest(first.id)}
                     >
-                      Reject
+                      {t('requestList.reject')}
                     </button>
                   </>
                 )}
@@ -302,7 +301,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                         onClick={() =>
                           setInteractiveSearch({
                             requestProcess,
-                            title: title || `Book #${bookId}`,
+                            title: title || t('requestList.bookId', { id: bookId }),
                             author: 'book_author' in first ? first.book_author : null,
                             profile: first.profile_name,
                           })
@@ -339,7 +338,8 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                         'requester_name' in request ? request.requester_name : null,
                         t('requests.unknownRequester'),
                       )}{' '}
-                      · {request.status} · {request.profile_name ?? 'Default profile'}
+                      · {statusLabel(request.status)} ·{' '}
+                      {request.profile_name ?? t('catalogDetail.requestDefault')}
                     </li>
                   ))}
                 </ul>
@@ -350,7 +350,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
       )}
       {!loading && groups.size === 0 && (
         <p className="mt-6 rounded-xl border border-dashed border-(--border-muted) p-8 text-sm opacity-65">
-          No {history ? 'historic' : 'active'} requests.
+          {t(history ? 'requestList.noHistory' : 'requestList.noActive')}
         </p>
       )}
       {interactiveSearch && (

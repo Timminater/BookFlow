@@ -1,6 +1,8 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useState, useRef } from 'react';
 
 import { useLanguage } from '../../../contexts/LanguageContext';
+import { useMediaQuery } from '../../../hooks/useMediaQuery';
+import { useDependencyEffect } from '../../../hooks/useMountEffect';
 import type { AdminUser } from '../../../services/api';
 import type { CreateUserFormState } from './types';
 import { canCreateLocalUsersForAuthMode } from './types';
@@ -99,6 +101,53 @@ export const UserListView = ({
     }
   };
 
+  const compact = useMediaQuery('(max-width: 62rem)');
+  const editorHeading = useRef<HTMLHeadingElement>(null);
+  useDependencyEffect(() => {
+    if (showEditForm && compact && editorHeading.current) {
+      editorHeading.current.focus({ preventScroll: true });
+      editorHeading.current.scrollIntoView({ block: 'start' });
+    }
+  }, [showEditForm, compact, editingUser?.id]);
+  const renderEditor = (user: AdminUser) => (
+    <UserAccountCardContent
+      user={user}
+      onUserChange={onEditingUserChange}
+      onSave={onEditSave}
+      saving={saving}
+      onCancel={onCancelEdit}
+      editPassword={editPassword}
+      onEditPasswordChange={onEditPasswordChange}
+      editPasswordConfirm={editPasswordConfirm}
+      onEditPasswordConfirmChange={onEditPasswordConfirmChange}
+      onDelete={() => setConfirmDelete(user.id)}
+      onConfirmDelete={() => {
+        void handleDelete(user.id);
+      }}
+      onCancelDelete={() => setConfirmDelete(null)}
+      isDeletePending={confirmDelete === user.id}
+      deleting={deletingUserId === user.id}
+    />
+  );
+  if (compact && showEditForm && editingUser && editingUser.id === activeEditUserId) {
+    return (
+      <section className="min-w-0 space-y-4">
+        <h2
+          className="scroll-mt-24 text-lg font-semibold wrap-anywhere"
+          ref={editorHeading}
+          tabIndex={-1}
+        >
+          {t('admin.editUser')} · {editingUser.username}
+        </h2>
+        <UserRoleControl
+          user={editingUser}
+          onUserChange={onEditingUserChange}
+          tooltipPosition="bottom"
+        />
+        {renderEditor(editingUser)}
+      </section>
+    );
+  }
   return (
     <div className="space-y-4">
       {(() => {
@@ -140,7 +189,9 @@ export const UserListView = ({
               <div>
                 <h2 className="font-semibold">{t('admin.allUsers')}</h2>
                 <p className="mt-1 text-xs opacity-60">
-                  {t('admin.userCount', { count: users.length })}
+                  {t(users.length === 1 ? 'admin.oneUser' : 'admin.userCount', {
+                    count: users.length,
+                  })}
                 </p>
               </div>
               <label className="w-full sm:w-72">
@@ -158,7 +209,7 @@ export const UserListView = ({
             </div>
 
             <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-              <table className="min-w-full text-left text-sm">
+              <table className="account-table min-w-full text-left text-sm">
                 <thead className="bg-(--bg-soft) text-xs">
                   <tr>
                     <th className="px-4 py-3 font-medium">{t('admin.userColumn')}</th>
@@ -188,11 +239,11 @@ export const UserListView = ({
                     return (
                       <Fragment key={user.id}>
                         <tr className={active ? 'hover:bg-(--hover-surface)' : 'opacity-60'}>
-                          <td className="px-4 py-3">
+                          <td data-label={t('admin.userColumn')} className="px-4 py-3">
                             <button
                               type="button"
                               onClick={() => onOpenUser(user)}
-                              className="text-left hover:text-sky-600 hover:underline"
+                              className="max-w-full text-left hover:text-sky-600 hover:underline"
                             >
                               <UserIdentityHeader
                                 user={user}
@@ -201,9 +252,13 @@ export const UserListView = ({
                               />
                             </button>
                           </td>
-                          <td className="px-4 py-3 text-xs">{user.email || '-'}</td>
-                          <td className="px-4 py-3 text-xs">{user.auth_source}</td>
-                          <td className="px-4 py-3">
+                          <td data-label={t('admin.emailColumn')} className="px-4 py-3 text-xs">
+                            {user.email || '-'}
+                          </td>
+                          <td data-label={t('admin.authColumn')} className="px-4 py-3 text-xs">
+                            {user.auth_source === 'builtin' ? t('admin.builtin') : user.auth_source}
+                          </td>
+                          <td data-label={t('admin.roleColumn')} className="px-4 py-3">
                             {hasLoadedEditUser && editingUser ? (
                               <UserRoleControl
                                 user={editingUser}
@@ -214,17 +269,23 @@ export const UserListView = ({
                               <UserRoleControl user={user} />
                             )}
                           </td>
-                          <td className="px-4 py-3 text-xs">
+                          <td data-label={t('admin.statusColumn')} className="px-4 py-3 text-xs">
                             {active ? t('admin.activeStatus') : t('admin.inactiveStatus')}
                           </td>
-                          <td className="px-4 py-3 text-xs whitespace-nowrap">
+                          <td
+                            data-label={t('admin.createdColumn')}
+                            className="px-4 py-3 text-xs whitespace-nowrap"
+                          >
                             {new Date(
                               user.created_at.endsWith('Z')
                                 ? user.created_at
                                 : `${user.created_at}Z`,
                             ).toLocaleDateString()}
                           </td>
-                          <td className="px-4 py-3 text-right">
+                          <td
+                            data-label={t('admin.actionsColumn')}
+                            className="px-4 py-3 text-right"
+                          >
                             <button
                               type="button"
                               onClick={toggleUserEditor}
@@ -242,24 +303,7 @@ export const UserListView = ({
                             <td colSpan={7} className="bg-(--bg) p-4">
                               <div id={editorPanelId}>
                                 {hasLoadedEditUser && editingUser ? (
-                                  <UserAccountCardContent
-                                    user={editingUser}
-                                    onUserChange={onEditingUserChange}
-                                    onSave={onEditSave}
-                                    saving={saving}
-                                    onCancel={onCancelEdit}
-                                    editPassword={editPassword}
-                                    onEditPasswordChange={onEditPasswordChange}
-                                    editPasswordConfirm={editPasswordConfirm}
-                                    onEditPasswordConfirmChange={onEditPasswordConfirmChange}
-                                    onDelete={() => setConfirmDelete(user.id)}
-                                    onConfirmDelete={() => {
-                                      void handleDelete(user.id);
-                                    }}
-                                    onCancelDelete={() => setConfirmDelete(null)}
-                                    isDeletePending={confirmDelete === user.id}
-                                    deleting={deletingUserId === user.id}
-                                  />
+                                  renderEditor(editingUser)
                                 ) : (
                                   <div className="text-sm opacity-60">
                                     {t('admin.loadingUserDetails')}

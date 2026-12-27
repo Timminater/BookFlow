@@ -392,3 +392,60 @@ describe('Foliate adapter readiness', () => {
     expect(removeRelocationListener).toHaveBeenCalledWith('relocate', expect.any(Function));
   });
 });
+
+it('opens an offline EPUB and searches chapters without fetching an object URL', async () => {
+  const view = Object.assign(mockView(new EventTarget()), {
+    async *search() {
+      yield { progress: 0.5 };
+      yield {
+        label: 'Een',
+        subitems: [{ cfi: 'epubcfi(/6/2)', excerpt: { pre: 'a', match: 'é', post: 'b' } }],
+      };
+      yield {
+        label: 'Twee',
+        subitems: [{ cfi: 'epubcfi(/6/4)', excerpt: { pre: 'c', match: 'e', post: 'd' } }],
+      };
+      yield 'done';
+    },
+    clearSearch: vi.fn(),
+  });
+  stubBookFetchAndView(view);
+  const adapter = await createFoliateAdapter('reflowable');
+  await adapter.open(mockContainer().container, { ...file, content: new Blob(['epub']) });
+  const run = new AbortController();
+  const hits = vi.fn();
+  await adapter.search?.('e', run.signal, hits);
+  expect(hits).toHaveBeenCalledTimes(2);
+  expect(hits).toHaveBeenCalledWith([
+    expect.objectContaining({ section: 'Een', cfi: 'epubcfi(/6/2)' }),
+  ]);
+  run.abort();
+  await adapter.search?.('e', run.signal, hits);
+  expect(hits).toHaveBeenCalledTimes(2);
+  adapter.clearSearch?.();
+  expect(view.clearSearch).toHaveBeenCalledOnce();
+  expect(fetch).not.toHaveBeenCalled();
+  adapter.close();
+});
+
+it('marks a late reflow as presentation-only while allowing the following page turn', async () => {
+  const base = mockView(new EventTarget());
+  const renderer = Object.assign(new EventTarget(), base.renderer);
+  const view = Object.assign(base, { renderer });
+  stubBookFetchAndView(view);
+  const adapter = await createFoliateAdapter('reflowable');
+  await adapter.open(mockContainer().container, file);
+  const onPosition = vi.fn();
+  adapter.subscribe(onPosition);
+  renderer.dispatchEvent(new CustomEvent('relocate', { detail: { reason: 'anchor' } }));
+  view.dispatchEvent(new CustomEvent('relocate', { detail: { fraction: 0.1 } }));
+  expect(onPosition).toHaveBeenLastCalledWith({
+    value: 'fraction:0.1',
+    progression: 0.1,
+    presentationOnly: true,
+  });
+  renderer.dispatchEvent(new CustomEvent('relocate', { detail: { reason: 'page' } }));
+  view.dispatchEvent(new CustomEvent('relocate', { detail: { fraction: 0.2 } }));
+  expect(onPosition).toHaveBeenLastCalledWith({ value: 'fraction:0.2', progression: 0.2 });
+  adapter.close();
+});

@@ -1,3 +1,4 @@
+import { useLanguage } from '../../contexts/LanguageContext';
 import type { ReaderTocItem } from '../types';
 
 interface ReaderTocPanelProps {
@@ -27,21 +28,30 @@ const TocItems = ({ items, onSelect }: Pick<ReaderTocPanelProps, 'items' | 'onSe
   </ul>
 );
 
-export const ReaderTocPanel = ({ items, onSelect, onClose }: ReaderTocPanelProps) => (
-  <aside
-    className="absolute top-14 bottom-3 left-3 z-30 w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-black/10 bg-white p-4 text-slate-900 shadow-xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100"
-    aria-label="Table of contents"
-  >
-    <div className="mb-3 flex items-center justify-between">
-      <h2 className="font-semibold">Contents</h2>
-      <button type="button" onClick={onClose} aria-label="Close contents">
-        ×
-      </button>
-    </div>
-    {items.length === 0 ? (
-      <p className="text-sm opacity-70">No table of contents available.</p>
-    ) : (
-      <TocItems items={items} onSelect={onSelect} />
-    )}
-  </aside>
-);
+export const ReaderTocPanel = ({ items, onSelect, onClose }: ReaderTocPanelProps) => {
+  const nl = useLanguage().language === 'nl';
+  return (
+    <aside
+      className="absolute top-14 bottom-3 left-3 z-30 w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-black/10 bg-white p-4 text-slate-900 shadow-xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100"
+      aria-label={nl ? 'Inhoudsopgave' : 'Table of contents'}
+    >
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="font-semibold">{nl ? 'Inhoud' : 'Contents'}</h2>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={nl ? 'Inhoud sluiten' : 'Close contents'}
+        >
+          ×
+        </button>
+      </div>
+      {items.length === 0 ? (
+        <p className="text-sm opacity-70">
+          {nl ? 'Geen inhoudsopgave beschikbaar.' : 'No table of contents available.'}
+        </p>
+      ) : (
+        <TocItems items={items} onSelect={onSelect} />
+      )}
+    </aside>
+  );
+};

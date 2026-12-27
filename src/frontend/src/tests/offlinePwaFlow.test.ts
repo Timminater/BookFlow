@@ -243,3 +243,65 @@ describe('offline PWA flow', () => {
     expect(result.books.map((book) => book.fileId)).toEqual([3, 1]);
   });
 });
+
+it('keeps the newest three books and recovers a Kobo anchor only for selected books', async () => {
+  const store = new MemoryOfflineReadingStore();
+  const library = new OfflineReadingLibrary(store, async () => new Response('epub'));
+  const api = {
+    readingProgress: async () => ({
+      items: [1, 2, 3, 4, 5].map((id) => progress(id, id, { source: 'kobo', file_id: null })),
+      offset: 0,
+      limit: 10,
+    }),
+    readingProgressForBook: vi.fn(async (id: number) => ({
+      progress: progress(id, id, { locator: { value: 'epubcfi(/6/4)' } }),
+    })),
+    book: async (id: number) => detail(id),
+  };
+  const result = await syncOfflineContinueReading(accountId, api, library, store);
+  expect(result.books.map((item) => item.bookId)).toEqual([5, 4, 3]);
+  expect(api.readingProgressForBook).toHaveBeenCalledTimes(3);
+  expect(result.books[0].progress.locator).toBe('epubcfi(/6/4)');
+});
+
+it('retains cached content across a timeout but removes it after revocation', async () => {
+  const store = new MemoryOfflineReadingStore();
+  const library = new OfflineReadingLibrary(store, partialFailureFetcher, () => timestamp(7));
+  await library.cacheBook(cachedInput(2));
+  let revoked = false;
+  const api = {
+    readingProgress: async () => ({ items: [progress(2, 2)], offset: 0, limit: 10 }),
+    book: async () => {
+      throw Object.assign(new Error('unavailable'), { status: revoked ? 403 : 503 });
+    },
+  };
+  const first = await syncOfflineContinueReading(accountId, api, library, store);
+  expect(first.outcomes[0]?.status).toBe('kept_existing_copy');
+  expect(first.books).toHaveLength(1);
+  revoked = true;
+  const second = await syncOfflineContinueReading(accountId, api, library, store);
+  expect(second.books).toHaveLength(0);
+});
+
+it('keeps newer local progress and never carries an exact locator across editions', async () => {
+  const store = new MemoryOfflineReadingStore();
+  const library = new OfflineReadingLibrary(store, async () => new Response('epub'));
+  await library.cacheBook(cachedInput(1));
+  await library.recordProgress(accountId, 1, 1, {
+    locator: 'page:7',
+    progression: 0.07,
+    completed: false,
+    lastReadAt: timestamp(7),
+  });
+  const api = {
+    readingProgress: async () => ({
+      items: [progress(1, 2), progress(2, 3, { file_id: 123, locator: { value: 'wrong' } })],
+      offset: 0,
+      limit: 10,
+    }),
+    book: async (id: number) => detail(id),
+  };
+  await syncOfflineContinueReading(accountId, api, library, store);
+  expect((await store.getBook(accountId, 1))?.progress.locator).toBe('page:7');
+  expect((await store.getBook(accountId, 2))?.progress.locator).toBe('');
+});

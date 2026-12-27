@@ -25,9 +25,12 @@ from bookflow.core.kobo_db import (
     KOBO_DEVICE_SESSIONS_SQL,
     KOBO_READING_STATES_SQL,
 )
+from bookflow.core.kobo_delivery import KOBO_DELIVERY_SQL
 from bookflow.core.logger import setup_logger
 from bookflow.core.metadata_history_schema import METADATA_FIELD_HISTORY_MIGRATION_SQL
 from bookflow.core.platform_features_schema import PLATFORM_FEATURES_MIGRATION_SQL
+from bookflow.core.reading_features_schema import READING_FEATURES_SQL
+from bookflow.core.reading_positions import READING_POSITIONS_SCHEMA
 from bookflow.core.request_validation import (
     normalize_request_status,
     validate_status_transition,
@@ -1156,6 +1159,10 @@ CREATE TABLE backup_retention (
 );
 """
 _MIGRATION_035_CHECKSUM = hashlib.sha256(_MIGRATION_035_DEFINITION.encode()).hexdigest()
+_MIGRATION_036_DEFINITION = READING_FEATURES_SQL + READING_POSITIONS_SCHEMA + KOBO_DELIVERY_SQL
+_MIGRATION_036_CHECKSUM = hashlib.sha256(
+    _MIGRATION_036_DEFINITION.replace("\r\n", "\n").encode()
+).hexdigest()
 
 
 def _require_loaded_user(user: dict[str, Any] | None) -> dict[str, Any]:
@@ -1497,6 +1504,12 @@ class UserDB:
                             checksum=_MIGRATION_035_CHECKSUM,
                             apply=self._apply_migration_035,
                         ),
+                        Migration(
+                            version=36,
+                            name="personal-shelves-reading-and-delivery",
+                            checksum=_MIGRATION_036_CHECKSUM,
+                            apply=self._apply_migration_036,
+                        ),
                     ),
                 )
                 migrator.migrate()
@@ -1790,6 +1803,10 @@ class UserDB:
     @staticmethod
     def _apply_migration_035(conn: sqlite3.Connection) -> None:
         _execute_sql_script(conn, _MIGRATION_035_DEFINITION)
+
+    @staticmethod
+    def _apply_migration_036(conn: sqlite3.Connection) -> None:
+        _execute_sql_script(conn, _MIGRATION_036_DEFINITION)
 
     @staticmethod
     def _backfill_catalog_phase_one(conn: sqlite3.Connection) -> None:

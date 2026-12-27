@@ -43,7 +43,12 @@ connect/select the Kobo, confirm the pairing and patch, then safely eject and
 synchronize. HTTPS login cookies stay in memory and passwords are not saved.
 An `SM1.<payload>.<signature>` code remains available for external-login users.
 The app creates the code in the background for password logins. The server
-validates the signature and expiry during claim/complete.
+validates the signature and expiry during claim and reservation. The wizard
+reserves an inactive endpoint before writing. It confirms the installation
+only after reading that endpoint back from the Kobo. This exchange requires
+the updated server. A lost confirmation can be retried within the pairing
+session. If the result remains uncertain, leave the USB cable attached and
+repeat the wizard with a fresh code once BookFlow is reachable again.
 
 Both release Docker images include the EXE and copy it to `/config/kobopatcher`
 for downloads. See [Kobo operations](../../docs/kobo.md) for volume replacement.

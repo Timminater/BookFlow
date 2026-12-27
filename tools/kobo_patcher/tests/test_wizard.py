@@ -49,8 +49,20 @@ def test_existing_reader_can_toggle_firmware_block_without_login(tmp_path, monke
 
     try:
         click("Firmware-updates beheren of Kobo herstellen")
+        assert all(
+            "koppelcode" not in label.cget("text")
+            for label in wizard.body.winfo_children() if isinstance(label, ttk.Label)
+        )
         click("Firmware- en herstelopties openen")
+        restore = next(
+            w for w in wizard.body.winfo_children()
+            if isinstance(w, ttk.Button) and w.cget("text") == "Gekozen reservekopie terugzetten"
+        )
+        assert restore.instate(["disabled"])
+        assert "Geen reservekopieën" in wizard.backup_box.get()
         click("Firmware-updates blokkeren")
+        assert "Oorspronkelijk" in wizard.backup_box.get()
+        assert device.display_name in wizard.backup_box.get()
         assert device.config_path.read_bytes() == (
             source + b"UpgradeServiceUrl=https://books.example/api/kobo/firmware/check\n"
         )

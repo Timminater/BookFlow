@@ -6,18 +6,21 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 
+import { useLanguage } from '../../contexts/LanguageContext';
 import { useDependencyEffect } from '../../hooks/useMountEffect';
 import type { ReaderAdapterFactory } from '../adapters/unavailableAdapter';
-import { initializeReaderAdapter } from '../readerInitialization';
+import { initializeReaderAdapter, locatorMatches } from '../readerInitialization';
 import { keyboardNavigationAction, tapZoneAction } from '../readerNavigation';
 import { loadReaderPreferences, saveReaderPreferences } from '../readerPreferences';
 import type {
   ReaderAdapter,
   ReaderFile,
   ReaderLocator,
+  ReaderProgress,
   ReaderPreferences,
   ReaderTocItem,
 } from '../types';
+import { ReaderLookup } from './ReaderLookup';
 import { ReaderSettingsPanel } from './ReaderSettingsPanel';
 import { ReaderTocPanel } from './ReaderTocPanel';
 import { ReaderToolbar } from './ReaderToolbar';
@@ -25,6 +28,7 @@ import { ReaderToolbar } from './ReaderToolbar';
 interface BrowserReaderProps {
   file: ReaderFile;
   initialLocator?: ReaderLocator | null;
+  serverProgress?: ReaderProgress | null;
   adapterFactory: ReaderAdapterFactory;
   onBack: () => void;
   onProgressChange: (locator: ReaderLocator) => void;
@@ -45,11 +49,22 @@ const themeClass = (theme: ReaderPreferences['theme']): string => {
 export const BrowserReader = ({
   file,
   initialLocator,
+  serverProgress,
   adapterFactory,
   onBack,
   onProgressChange,
   onDownload,
 }: BrowserReaderProps) => {
+  const nl = useLanguage().language === 'nl';
+  const [lookup, setLookup] = useState<{
+    mode: 'search' | 'history';
+    adapter: ReaderAdapter;
+  } | null>(null);
+  const [estimated, setEstimated] = useState(false);
+  const [preview, setPreview] = useState(false);
+  const [jumping, setJumping] = useState(false);
+  const [jumpFailed, setJumpFailed] = useState(false);
+  const returnPoint = useRef<ReaderLocator | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const adapterRef = useRef<ReaderAdapter | null>(null);
   const preferencesRef = useRef<ReaderPreferences>(loadReaderPreferences());
@@ -73,7 +88,7 @@ export const BrowserReader = ({
         progression: Math.max(0, Math.min(1, locator.progression)),
       };
       setPosition(normalized);
-      onProgressChange(normalized);
+      if (!returnPoint.current && !normalized.presentationOnly) onProgressChange(normalized);
     },
     [onProgressChange],
   );
@@ -122,9 +137,19 @@ export const BrowserReader = ({
           preferences: preferencesRef.current,
           isDisposed: () => disposed,
           onLocator: handleLocator,
+          // Rendering the restored page is not a new reading action.
+          onOpenLocator: setPosition,
         });
         if (disposed || !unsubscribe) return;
         unsubscribeErrors = adapter.subscribeErrors?.(reportReaderError) ?? null;
+        setEstimated(
+          Boolean(
+            initialLocator &&
+            (!initialLocator.value ||
+              initialLocator.value.startsWith('fraction:') ||
+              !locatorMatches(initialLocator, adapter.getLocator())),
+          ),
+        );
         setToc(adapter.getToc());
         setLoading(false);
       })
@@ -151,7 +176,7 @@ export const BrowserReader = ({
 
   useDependencyEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (tocOpen || settingsOpen) return;
+      if (tocOpen || settingsOpen || lookup || jumping || targetIsInteractive(event.target)) return;
       const action = keyboardNavigationAction(event);
       if (!action) return;
       event.preventDefault();
@@ -159,7 +184,51 @@ export const BrowserReader = ({
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [navigate, settingsOpen, tocOpen]);
+  }, [navigate, settingsOpen, tocOpen, lookup, jumping]);
+
+  const openLookup = (mode: 'search' | 'history') => {
+    const adapter = adapterRef.current;
+    if (!adapter) return;
+    setTocOpen(false);
+    setSettingsOpen(false);
+    setLookup({ mode, adapter });
+    setJumpFailed(false);
+  };
+
+  const finishPreview = () => {
+    adapterRef.current?.clearSearch?.();
+    returnPoint.current = null;
+    setPreview(false);
+  };
+
+  const jump = async (intent: 'preview' | 'restore' | 'return', target: ReaderLocator) => {
+    const adapter = adapterRef.current;
+    if (!adapter || jumping) return;
+    setLookup(null);
+    setJumpFailed(false);
+    returnPoint.current ??= position.value
+      ? position
+      : { value: `fraction:${position.progression}`, progression: position.progression };
+    setJumping(true);
+    setPreview(true);
+    try {
+      await adapter.goTo(target.value);
+      const current = adapter.getLocator();
+      if (!current || (intent === 'restore' && !locatorMatches(target, current))) {
+        setJumpFailed(true);
+        return;
+      }
+      setPosition(intent === 'restore' ? target : current);
+      if (intent !== 'preview') {
+        finishPreview();
+        if (intent === 'restore') onProgressChange(target);
+      }
+    } catch {
+      setJumpFailed(true);
+    } finally {
+      setJumping(false);
+    }
+  };
 
   const applyPreferences = (next: ReaderPreferences) => setPreferences(next);
 
@@ -212,9 +281,63 @@ export const BrowserReader = ({
           setSettingsOpen((open) => !open);
           setTocOpen(false);
         }}
+        onSearch={
+          !loading && ['epub', 'kepub'].includes(file.format.toLowerCase())
+            ? () => openLookup('search')
+            : undefined
+        }
+        onHistory={!loading && serverProgress ? () => openLookup('history') : undefined}
         onToggleFullscreen={toggleFullscreen}
         onDownload={onDownload}
       />
+      {lookup && (
+        <ReaderLookup
+          mode={lookup.mode}
+          adapter={lookup.adapter}
+          progress={serverProgress}
+          estimated={estimated}
+          onClose={() => {
+            lookup.adapter.clearSearch?.();
+            setLookup(null);
+          }}
+          onPreview={(value) => {
+            void jump('preview', { value, progression: 0 });
+          }}
+          onRestore={(locator) => {
+            void jump('restore', locator);
+          }}
+        />
+      )}
+      {preview && (
+        <div className="absolute inset-x-2 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-20 mx-auto flex max-w-md flex-wrap items-center justify-center gap-2 rounded-xl bg-slate-950 p-2 text-sm text-white shadow-xl">
+          {jumpFailed && (
+            <p role="alert" className="w-full text-center">
+              {nl ? 'Deze plek kon niet worden bevestigd.' : 'Could not confirm this position.'}
+            </p>
+          )}
+          <button
+            type="button"
+            className="min-h-11 flex-1 rounded-md border border-white/40 px-2"
+            disabled={jumping}
+            onClick={() => {
+              if (returnPoint.current) void jump('return', returnPoint.current);
+            }}
+          >
+            {nl ? 'Terug naar mijn leesplek' : 'Return to my place'}
+          </button>
+          <button
+            type="button"
+            className="min-h-11 flex-1 rounded-md bg-sky-700 px-2"
+            disabled={jumping}
+            onClick={() => {
+              finishPreview();
+              onProgressChange(position);
+            }}
+          >
+            {nl ? 'Hier verder lezen' : 'Continue here'}
+          </button>
+        </div>
+      )}
       {tocOpen && (
         <ReaderTocPanel
           items={toc}
@@ -244,20 +367,22 @@ export const BrowserReader = ({
       />
       {loading && !error && (
         <p className="pointer-events-none absolute inset-0 grid place-items-center text-sm opacity-70">
-          Opening book…
+          {nl ? 'Boek openen…' : 'Opening book…'}
         </p>
       )}
       {error && (
         <div className="absolute inset-0 grid place-items-center p-6">
           <div className="max-w-md rounded-lg border border-red-400/35 bg-red-500/10 p-5 text-center">
-            <p className="font-medium">Unable to open this book</p>
+            <p className="font-medium">
+              {nl ? 'Kan dit boek niet openen' : 'Unable to open this book'}
+            </p>
             <p className="mt-2 text-sm opacity-80">{error}</p>
             <button
               type="button"
               className="mt-4 rounded bg-sky-700 px-3 py-2 text-sm text-white"
               onClick={onBack}
             >
-              Back to book
+              {nl ? 'Terug naar boek' : 'Back to book'}
             </button>
           </div>
         </div>

@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { LanguageProvider } from '../contexts/LanguageContext';
 import { AdminDownloadsPage } from '../pages/AdminDownloadsPage';
 
 afterEach(cleanup);
@@ -12,25 +13,27 @@ describe('AdminDownloadsPage', () => {
     const onRetry = vi.fn();
     const onOpenRequest = vi.fn();
     render(
-      <AdminDownloadsPage
-        status={{
-          error: {
-            retryable: { id: 'retryable', title: 'Retryable', author: '', retry_available: true },
-            requested: {
-              id: 'requested',
-              title: 'Requested',
-              author: '',
-              request_id: 24,
-              retry_available: false,
+      <LanguageProvider>
+        <AdminDownloadsPage
+          status={{
+            error: {
+              retryable: { id: 'retryable', title: 'Retryable', author: '', retry_available: true },
+              requested: {
+                id: 'requested',
+                title: 'Requested',
+                author: '',
+                request_id: 24,
+                retry_available: false,
+              },
+              blocked: { id: 'blocked', title: 'Blocked', author: '' },
             },
-            blocked: { id: 'blocked', title: 'Blocked', author: '' },
-          },
-        }}
-        onCancel={vi.fn()}
-        onRetry={onRetry}
-        onOpenRequest={onOpenRequest}
-        onRefresh={vi.fn()}
-      />,
+          }}
+          onCancel={vi.fn()}
+          onRetry={onRetry}
+          onOpenRequest={onOpenRequest}
+          onRefresh={vi.fn()}
+        />
+      </LanguageProvider>,
     );
 
     expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);

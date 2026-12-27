@@ -22,6 +22,7 @@ from bookflow.core.durable_jobs import DurableJobService
 from bookflow.core.library_service import LibraryService
 from bookflow.core.release_profile_service import ReleaseProfileService
 from bookflow.core.request_workflow_service import RequestWorkflowError, RequestWorkflowService
+from bookflow.core.series_next import next_in_series
 from bookflow.core.web_push_events import enqueue_web_push
 
 _LIST_PREFIX = "bf00d15c-0000-4000-8000-"
@@ -61,12 +62,13 @@ class DiscoverList:
 
 
 _LIBRARY = DiscoverList(1, "library", "Nog niet op je Kobo")
+_SERIES = DiscoverList(3, "next-series", "Volgende deel in je serie")
 _RECENT = DiscoverList(2, "recent", "Nieuw in BookFlow")
 _BESTSELLERS = tuple(
     DiscoverList(16 + index, f"bestseller:{definition.key}", definition.label)
     for index, definition in enumerate(LIST_DEFINITIONS)
 )
-_LISTS = {item.number: item for item in (_LIBRARY, _RECENT, *_BESTSELLERS)}
+_LISTS = {item.number: item for item in (_LIBRARY, _RECENT, _SERIES, *_BESTSELLERS)}
 
 
 @dataclass(frozen=True)
@@ -107,12 +109,22 @@ class KoboDiscoverService:
             rows.append(_LIBRARY)
         if self._catalog.recent(user_id=user_id, offset=0, limit=1)["total"]:
             rows.append(_RECENT)
+        if self._series(user_id):
+            rows.append(_SERIES)
         dashboard = self._suggestions.dashboard(user_id=user_id, per_list_limit=1)
         totals = {str(item["key"]): int(item["total"]) for item in dashboard["lists"]}
         rows.extend(
             row for row in _BESTSELLERS if totals.get(row.key.removeprefix("bestseller:"), 0)
         )
         return rows
+
+    def _series(self, user_id: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [
+                entry["book"]
+                for entry in next_in_series(conn, user_id)
+                if entry["book"] and entry["book"]["available"]
+            ]
 
     def _resolve_list(self, *, user_id: int, list_id: str) -> DiscoverList:
         try:
@@ -133,6 +145,9 @@ class KoboDiscoverService:
     def page(self, *, user_id: int, list_id: str, offset: int, limit: int) -> DiscoverPage:
         """Return one page of a row; raises DiscoverError for an unknown BookFlow row."""
         row = self._resolve_list(user_id=user_id, list_id=list_id)
+        if row is _SERIES:
+            books = self._series(user_id)
+            return DiscoverPage(books=books[offset : offset + limit], total=len(books))
         if row is _LIBRARY:
             return self._library_page(user_id=user_id, offset=offset, limit=limit)
         if row is _RECENT:

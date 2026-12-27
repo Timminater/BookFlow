@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from bookflow.core.book_inspection import inspect_epub, record_inspection
 from bookflow.core.book_matcher import (
     BookMatch,
     BookMatchCandidate,
@@ -325,6 +326,11 @@ class CatalogService:
         request_attempt_id: int | None = None,
     ) -> dict[str, Any]:
         """Persist a published central file or return the existing SHA record."""
+        inspection = (
+            inspect_epub(published_file.path)
+            if published_file.file_format in {"epub", "kepub"}
+            else None
+        )
         normalized_content_type = self._file_content_type(
             content_type=content_type,
             file_format=published_file.file_format,
@@ -389,6 +395,8 @@ class CatalogService:
                 row = conn.execute(
                     "SELECT * FROM book_files WHERE id = ?", (cursor.lastrowid,)
                 ).fetchone()
+                if inspection and row is not None:
+                    record_inspection(conn, row["id"], inspection)
                 if row is not None and request_attempt_id is not None:
                     RequestWorkflowService(self._db_path).finish_attempt(
                         conn, request_attempt_id, row["id"]

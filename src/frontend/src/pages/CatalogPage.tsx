@@ -27,7 +27,7 @@ const Cover = ({ book, alt }: { book: V1CatalogBook; alt: string }) =>
     </div>
   );
 
-export const CatalogPage = () => {
+export const CatalogPage = ({ isAdmin = false }: { isAdmin?: boolean }) => {
   const { t } = useLanguage();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -210,7 +210,9 @@ export const CatalogPage = () => {
         )}
       </div>
       {!loading && !error && (
-        <p className="mb-4 text-sm opacity-65">{t('common.results', { count: total })}</p>
+        <p className="mb-4 text-sm opacity-65">
+          {t(total === 1 ? 'catalog.result' : 'common.results', { count: total })}
+        </p>
       )}
       {loading && <p className="py-10 text-sm opacity-65">{t('catalog.loading')}</p>}
       {error && (
@@ -314,7 +316,22 @@ export const CatalogPage = () => {
           )}
           {externalLoading && <p className="mt-4 text-sm opacity-65">{t('bookAdd.searching')}</p>}
           {externalError && (
-            <p className="mt-4 text-sm text-red-600 dark:text-red-400">{externalError}</p>
+            <p className="mt-4 text-sm text-red-600 dark:text-red-400">
+              {externalError.startsWith('No metadata provider configured') ? (
+                <>
+                  {t('catalog.configMissing')}{' '}
+                  {isAdmin ? (
+                    <Link to="/admin/settings?tab=metadata" className="underline">
+                      {t('catalog.configure')}
+                    </Link>
+                  ) : (
+                    t('catalog.askAdmin')
+                  )}
+                </>
+              ) : (
+                externalError
+              )}
+            </p>
           )}
           {externalBooks.length > 0 && (
             <div className="mt-4 divide-y divide-(--border-muted)">

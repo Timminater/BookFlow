@@ -140,7 +140,7 @@ class PairingClient:
     def complete(self, session_id: str, device_label: str) -> str:
         result = self._request(
             "POST",
-            "/api/kobo/pair/complete",
+            "/api/kobo/pair/reserve",
             {"pairing_session": session_id, "device_label": device_label[:120]},
         )
         endpoint = result.get("api_endpoint")
@@ -161,10 +161,28 @@ class PairingClient:
             or "/" in parsed.path.removeprefix("/api/kobo/")
         ):
             raise PairingError("BookFlow returned an invalid Kobo endpoint")
+        if result.get("pending") is not True:
+            raise PairingError("Werk BookFlow bij om de Kobo veilig te koppelen.")
         return endpoint
 
+    def confirm(self, session_id: str, endpoint: str) -> None:
+        """Only send the endpoint read back after writing and flushing the configuration."""
+        for attempt in range(3):
+            try:
+                result = self._request(
+                    "POST", "/api/kobo/pair/confirm",
+                    {"pairing_session": session_id, "api_endpoint": endpoint},
+                )
+                if result.get("confirmed") is True:
+                    return
+            except PairingError:
+                pass
+            if attempt < 2:
+                time.sleep(0.25 * 2**attempt)
+        raise PairingError("BookFlow kon de nieuwe koppeling niet bevestigen.")
+
     def revoke(self, session_id: str, *, attempts: int = 3, backoff_seconds: float = 0.25) -> bool:
-        """Revoke a completed pairing token and report whether the server confirmed it.
+        """Cancel an unfinished reservation. Confirmed pairings cannot be revoked here.
 
         A local filesystem failure must not silently leave a usable Kobo token behind.
         Retries are deliberately short: the GUI remains responsive enough to explain a

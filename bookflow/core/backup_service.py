@@ -590,6 +590,50 @@ class BackupService:
                     "UPDATE backup_records SET status = 'deleted' WHERE id = ?", (backup_id,)
                 )
 
+    def last_record_id(self) -> str:
+        """Distinguish a replacement job after removal of today's scheduled archive."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM backup_records ORDER BY created_at DESC,rowid DESC LIMIT 1"
+            ).fetchone()
+        return str(row[0]) if row else "initial"
+
+    def storage_overview(self) -> dict[str, Any]:
+        """Only describe archives still present, leaving missing records for review."""
+        rows = self.list()
+        with self._connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM backup_records WHERE status!='deleted'"
+            ).fetchone()[0]
+        sizes = {
+            "database": self.database_path.stat().st_size,
+            "covers": 0,
+            "patcher": 0,
+            "other": 0,
+        }
+        for path in _safe_config_files(self.config_dir, self.backup_dir):
+            parts = path.relative_to(self.config_dir).as_posix().lower()
+            category = (
+                "covers" if "cover" in parts else "patcher" if "patcher" in parts else "other"
+            )
+            with suppress(FileNotFoundError):
+                sizes[category] += path.stat().st_size
+        return {
+            "present": len(rows),
+            "missing": count - len(rows),
+            "verified_at": max(
+                (
+                    row["verified_at"]
+                    for row in rows
+                    if row["verified_at"] and row["status"] != "invalid"
+                ),
+                default=None,
+            ),
+            "archive_bytes": sum(row["size_bytes"] for row in rows),
+            "uncompressed": sizes,
+            "free_bytes": shutil.disk_usage(self.backup_dir).free,
+        }
+
     def daily_backup_due(self, now: datetime) -> bool:
         """Return whether today's deterministic jittered automatic backup is due."""
         current = now.astimezone(UTC)
@@ -601,13 +645,23 @@ class BackupService:
         )
         if current < target:
             return False
+        # A recorded backup may have been moved or removed outside BookFlow.
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT MAX(created_at) FROM backup_records WHERE status != 'deleted'"
-            ).fetchone()
-        if row is None or row[0] is None:
-            return True
-        latest = datetime.fromisoformat(str(row[0]))
+            archives = conn.execute(
+                "SELECT created_at, filename, size_bytes FROM backup_records WHERE status IN ('available','staged') ORDER BY created_at DESC"
+            )
+            for created, filename, size in archives:
+                path = self.backup_dir / filename
+                if Path(filename).name != filename or path.is_symlink():
+                    continue
+                try:
+                    if path.is_file() and path.stat().st_size == size:
+                        latest = datetime.fromisoformat(str(created))
+                        break
+                except OSError:
+                    continue
+            else:
+                return True
         # SQLite's CURRENT_TIMESTAMP is timezone-naive; normalize it as UTC
         # rather than allowing the host locale to shift the daily cutoff.
         latest = latest.replace(tzinfo=UTC) if latest.tzinfo is None else latest.astimezone(UTC)

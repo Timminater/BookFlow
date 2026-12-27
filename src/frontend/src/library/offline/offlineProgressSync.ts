@@ -1,30 +1,8 @@
 import { isServerProgressNewer } from './offlineReadingLibrary';
 import type { OfflineReadingStore } from './offlineReadingStore';
-import type { OfflineBook, ProgressSender, ProgressSyncSummary, ReadingProgress } from './types';
+import type { ProgressSender, ProgressSyncSummary } from './types';
 
 const EMPTY_SUMMARY: ProgressSyncSummary = { sent: 0, discardedAsStale: 0, failed: 0 };
-
-const replaceProgressWhenCurrentIsNotNewer = (
-  book: OfflineBook,
-  incoming: ReadingProgress,
-): OfflineBook => {
-  if (isServerProgressNewer(book.progress.lastReadAt, incoming.lastReadAt)) return book;
-  return { ...book, progress: incoming, lastAccessedAt: incoming.lastReadAt };
-};
-
-const removeQueueEntryIfUnchanged = async (
-  store: OfflineReadingStore,
-  accountId: string,
-  fileId: number,
-  sentAt: string,
-): Promise<void> => {
-  // A user may turn a page while the request is in flight. Never discard that
-  // newer action merely because the older request has completed.
-  const current = await store.getPendingProgress(accountId, fileId);
-  if (current?.lastReadAt === sentAt) {
-    await store.deletePendingProgress(accountId, fileId);
-  }
-};
 
 /** Flushes pending local updates and refuses to overwrite a newer server position. */
 export const syncOfflineProgress = async (
@@ -38,17 +16,10 @@ export const syncOfflineProgress = async (
       try {
         const response = await send(update);
         const server = response.progress;
+        await store.acknowledge(update, server);
         if (server && isServerProgressNewer(server.lastReadAt, update.lastReadAt)) {
-          const book = await store.getBook(accountId, update.fileId);
-          if (book) await store.putBook(replaceProgressWhenCurrentIsNotNewer(book, server));
-          await removeQueueEntryIfUnchanged(store, accountId, update.fileId, update.lastReadAt);
           return { sent: 0, discardedAsStale: 1, failed: 0 };
         }
-        if (server) {
-          const book = await store.getBook(accountId, update.fileId);
-          if (book) await store.putBook(replaceProgressWhenCurrentIsNotNewer(book, server));
-        }
-        await removeQueueEntryIfUnchanged(store, accountId, update.fileId, update.lastReadAt);
         return { sent: 1, discardedAsStale: 0, failed: 0 };
       } catch {
         // Leave this exact action in the queue. The next online event retries it.

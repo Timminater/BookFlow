@@ -11,13 +11,14 @@ and Tk, so users do not need to install a runtime.
    code on the website and select the wizard's code option.
 2. Connect the Kobo via USB, choose **Connect** on the reader, and select the
    intended reader. If several devices are attached, selection is mandatory.
-3. Review the account, server and device, then confirm. The wizard makes a
-   configuration backup, creates the account's Kobo token, writes the five service URLs
-   and the firmware check setting,
-   updates cached resources that still reference the old BookFlow token
-   and verifies the result. A failed write attempts rollback and revokes the new
-   token. BookFlow currently permits one active reader token per user: a new
-   pairing replaces that user's previous token.
+3. Review the account, server and device. The wizard reserves an inactive token,
+   backs up the configuration, writes the service URLs and firmware setting,
+   updates cached resources and reads the file back. Only then does BookFlow
+   exchange the previous token for the new one. Failed writes leave the previous
+   token valid. The wizard retries confirmation safely if a reply is lost. If it
+   cannot determine the outcome, leave the reader connected and repeat the wizard
+   with a new code once connected to the network. Update both BookFlow and the
+   patcher before replacing an existing pairing.
 4. Safely eject, disconnect, restart the reader, connect to Wi-Fi and synchronize.
    Books must be present in that account's Kobo-sync list.
 
@@ -25,6 +26,27 @@ The official Kobo Store/OverDrive synchronization changes when using BookFlow.
 Existing files and `KoboReader.sqlite` are not edited by the patcher. The
 offline restore option can restore a saved configuration or the official Kobo
 endpoint without an account login.
+
+### Pairing API and recovery
+
+The website issues a single-use code at `POST /api/v1/users/me/kobo-pairing-code`.
+The wizard uses the following routes under `/api/kobo/pair` on the confirmed
+server. Treat both the session and the full endpoint as secrets.
+
+| Request | Result |
+| --- | --- |
+| `POST /claim` with `code` | Returns a short-lived `pairing_session` and the original server address. |
+| `POST /reserve` with `pairing_session` and `device_label` | Returns the inactive `api_endpoint` once. The existing token stays valid. |
+| `POST /confirm` with `pairing_session` and the saved `api_endpoint` | Verifies the endpoint, checks that the previous pairing is unchanged, and switches credentials atomically. Repeating the same confirmation within the session succeeds while this pairing remains active. |
+| `DELETE /session` with `pairing_session` | Cancels a pending reservation. A confirmed two-step pairing can only be revoked from BookFlow's account controls. |
+
+If USB writing or verification fails, the wizard attempts to restore the
+previous configuration. A confirmed cancellation after a failed server
+confirmation also restores that backup. When the result is uncertain the
+wizard leaves the saved file in place, because the server may have switched
+tokens already. An expired reservation cannot be activated. The legacy
+`POST /complete` route remains available only for initial pairing with no
+active token. Previously configured readers can continue to sync unchanged.
 
 ## Upgrading an existing reader or configuring it manually
 
@@ -141,7 +163,7 @@ Automated tests exercise initialization, auth, paginated/delta sync, download,
 bookmarks, cross-user isolation, the production browser-origin guard and patcher
 login/rollback. These are distinct from physical firmware acceptance.
 
-### September 2026 compatibility review
+### Device compatibility
 
 Compared against [Calibre-Web](https://github.com/janeczku/calibre-web/blob/master/cps/kobo.py)
 and [Grimmory's Kobo services](https://github.com/grimmory-tools/grimmory/tree/develop/backend/src/main/java/org/booklore/service/kobo).
@@ -156,9 +178,50 @@ shapes does not replace testing on physical firmware.
 | Reading progress | Newest reading timestamp wins in both directions, including intentional backwards moves; stale offline writes cannot replace newer reading. |
 | Web resume | Server timestamps are compared with local saved positions; Kobo updates clear obsolete web CFIs or replace them with translated CFIs. |
 | Sentence positions | The pinned kepubify converter exports a separate cached KEPUB. Original EPUB CFIs map to real KoboSpan IDs and back, only when chapter text matches. Unsupported locators/editions retain percentage-only progress. |
-| Collections | BookFlow has no collection model to synchronize; tags remain empty. |
+| Collections | Enabled personal shelves publish one-way Kobo collections. BookFlow sends changes and removals through the same sync cursor as books. A manual selection survives removal of a shelf. |
 | Store services | Purchases, subscriptions and loyalty functionality are not implemented; optional device requests receive the explicit compatibility shapes. The wishlist answers with an empty page. |
 | Discover | The reader's Discover tab shows BookFlow rows instead of the Kobo Store (see below). |
+
+### Delivery status
+
+Open **Kobo Sync** and select a book. If no reader is paired, use **Pair your
+Kobo**. Once paired, `GET /api/v1/users/me/kobo-delivery` returns the device
+label and one status per book for the signed-in user and current pairing.
+
+| Status | Meaning |
+| --- | --- |
+| `selected` | Waiting for the next library sync. |
+| `offered` | BookFlow included the selected edition in a sync response. |
+| `requested` | The Kobo requested the file and BookFlow returned HTTP 200 or 206. This does not prove that the reader saved or opened the file. |
+| `skipped` | The format is unsupported, the file is unavailable, or EPUB preparation failed. Other books continue to sync. |
+
+After correcting a problem, use **Offer again** and synchronize on the reader.
+This sends `POST /api/v1/users/me/kobo-books/{bookId}/retry` and creates a fresh
+revision for the current edition without changing the source of the selection.
+The server returns 202 on success, 404 for an unavailable selection and 429 for
+a second attempt within a minute. Pairing another reader resets delivery
+indicators. A later reading action cannot hide a replacement edition.
+
+### Smart shelves and Kobo collections
+
+1. Enable Kobo sync in settings. In **My library**, choose filters and select
+   **Save filters as shelf**. Enter a name and enable **Also sync as a Kobo
+   collection**.
+2. Select **Preview**. Check membership and additions or removals, then select
+   **Save**. Sync the reader to receive the collection.
+3. Use the menu beside the shelf to rename it, apply new filters, disable Kobo
+   sync for that shelf or remove the shelf. Deleting a shelf leaves the books
+   in the personal library. The reader keeps each book as long as it is selected
+   manually or by another enabled shelf.
+
+Membership follows the filters on future syncs. Only accessible EPUB and KEPUB
+files qualify. BookFlow manages the collections in one direction. Edits made on
+the reader do not change the saved filters. The web client lists personal
+shelves via `GET /api/v1/library/shelves`. A `POST` to that route previews the
+change. Resubmitting with the returned preview as `confirm` saves it only if
+the preview still matches. The device receives `NewTag`, `ChangedTag` and
+`DeletedTag` entries through `/v1/library/sync`. A rename preserves the tag ID.
+The device can also fetch its current tags at `/v1/library/tags`.
 
 ### Discover tab
 

@@ -27,6 +27,7 @@ interface UseAuthReturn {
   libraryCapability: LibraryCapability | null;
   authMode: string;
   username: string | null;
+  readerAccount: string;
   displayName: string | null;
   oidcButtonLabel: string | null;
   hideLocalAuth: boolean;
@@ -53,6 +54,7 @@ export function useAuth(options: UseAuthOptions = {}): UseAuthReturn {
   const [isAdmin, setIsAdmin] = useState(false);
   const [libraryCapability, setLibraryCapability] = useState<LibraryCapability | null>(null);
   const [authMode, setAuthMode] = useState('none');
+  const [readerAccount, setReaderAccount] = useState('local');
   const [username, setUsername] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState<string | null>(null);
   const [oidcButtonLabel, setOidcButtonLabel] = useState<string | null>(null);
@@ -75,6 +77,9 @@ export function useAuth(options: UseAuthOptions = {}): UseAuthReturn {
     setLibraryCapability(response.library_capability);
     setAuthMode(response.auth_mode || 'none');
     setUsername(response.username || null);
+    setReaderAccount(
+      response.reader_account ?? (response.username ? `name:${response.username}` : 'local'),
+    );
     setDisplayName(response.display_name || null);
     setOidcButtonLabel(response.oidc_button_label || null);
     setHideLocalAuth(response.hide_local_auth || false);
@@ -94,6 +99,7 @@ export function useAuth(options: UseAuthOptions = {}): UseAuthReturn {
       setIsAdmin(cached.profile.isAdmin);
       setLibraryCapability(capability);
       setUsername(cached.profile.username);
+      setReaderAccount(cached.profile.accountId);
       setDisplayName(cached.profile.displayName);
       return;
     }
@@ -206,7 +212,7 @@ export function useAuth(options: UseAuthOptions = {}): UseAuthReturn {
 
   const handleLogout = useCallback(async () => {
     try {
-      const accountId = username ?? 'local';
+      const accountId = readerAccount;
       const { logout_url } = await logout();
       await Promise.all([
         offlineReadingLibrary.clearAccount(accountId),
@@ -233,7 +239,7 @@ export function useAuth(options: UseAuthOptions = {}): UseAuthReturn {
       console.error('Logout failed:', error);
       showToast?.('Logout failed', 'error');
     }
-  }, [navigate, onLogoutSuccess, showToast, applyAuthResponse, username]);
+  }, [navigate, onLogoutSuccess, showToast, applyAuthResponse, readerAccount]);
 
   return {
     isAuthenticated,
@@ -243,6 +249,7 @@ export function useAuth(options: UseAuthOptions = {}): UseAuthReturn {
     libraryCapability,
     authMode,
     username,
+    readerAccount,
     displayName,
     oidcButtonLabel,
     hideLocalAuth,

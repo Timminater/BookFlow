@@ -10,6 +10,7 @@ import {
   toInteractiveCandidate,
   type InteractiveSearchSort,
 } from './interactiveSearchModel';
+import { rejectionLabel } from './requestsPresentation';
 import { CandidateEvidence, SearchIssues } from './SearchIssues';
 
 interface InteractiveSearchModalProps {
@@ -40,12 +41,7 @@ export const InteractiveSearchModal = ({
   onChanged,
 }: InteractiveSearchModalProps) => {
   const { t } = useLanguage();
-  const reasonLabel = (reason: string): string => {
-    if (reason === 'language_not_allowed' || reason === 'language_mismatch')
-      return t('searchIssues.languageReason');
-    if (reason === 'format_not_allowed') return t('searchIssues.formatReason');
-    return reason;
-  };
+  const reasonLabel = (reason: string) => rejectionLabel(reason, t);
   const [candidates, setCandidates] = useState<V1Candidate[]>([]);
   const [attempts, setAttempts] = useState<V1Attempt[]>([]);
   const [searchRun, setSearchRun] = useState<V1RequestSearchRun | null>(null);

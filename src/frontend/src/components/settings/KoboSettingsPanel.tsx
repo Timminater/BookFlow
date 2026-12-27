@@ -133,19 +133,23 @@ export const KoboSettingsPanel = ({ onShowToast, onEnabledChange }: KoboSettings
         )}
 
         <section className="rounded-xl border border-(--border-muted) p-4 sm:p-5">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <h4 className="font-medium">{t('koboPanel.enable')}</h4>
-              <p className="mt-1 text-sm opacity-65">{t('koboPanel.enableHelp')}</p>
-            </div>
+          <label
+            htmlFor="kobo-enabled"
+            className="flex cursor-pointer items-center justify-between gap-4"
+          >
+            <span className="min-w-0 wrap-anywhere">
+              <span className="block font-medium">{t('koboPanel.enable')}</span>
+              <span className="mt-1 block text-sm opacity-65">{t('koboPanel.enableHelp')}</span>
+            </span>
             <ToggleSwitch
+              id="kobo-enabled"
               checked={settings.enabled}
               onChange={(enabled) => void updateEnabled(enabled)}
               disabled={isUpdatingEnabled}
               color="emerald"
               ariaLabel={t('koboPanel.enable')}
             />
-          </div>
+          </label>
         </section>
 
         {settings.enabled && (

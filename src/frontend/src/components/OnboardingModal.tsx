@@ -24,7 +24,48 @@ import {
   HeadingField,
   ActionButton,
 } from './settings/fields';
+import { localizeSettingsField } from './settings/settingsLocalization';
 import { FieldWrapper } from './settings/shared';
+
+const stepNames: Record<string, string> = {
+  metadata_provider: 'Boekgegevens',
+  hardcover_setup: 'Hardcover instellen',
+  googlebooks_setup: 'Google Books instellen',
+  release_sources: 'Downloadbronnen',
+  direct_download_setup: 'Direct Download instellen',
+};
+const sourceName: Record<string, string> = {
+  openlibrary: 'Open Library',
+  hardcover: 'Hardcover',
+  googlebooks: 'Google Books',
+  prowlarr: 'Prowlarr',
+  direct_download: 'Direct Download',
+  irc: 'IRC',
+};
+
+export function prepareSetup(values: Record<string, unknown>) {
+  const has = (key: string) => typeof values[key] === 'string' && values[key].trim().length > 0;
+  let provider = toStringValue(values.METADATA_PROVIDER) ?? '';
+  if (
+    (provider === 'hardcover' && !has('HARDCOVER_API_KEY')) ||
+    (provider === 'googlebooks' && !has('GOOGLEBOOKS_API_KEY'))
+  )
+    provider = '';
+  const sources = (toStringArray(values.ONBOARDING_RELEASE_SOURCES) ?? []).filter((source) => {
+    if (source === 'prowlarr') return has('PROWLARR_URL') && has('PROWLARR_API_KEY');
+    if (source === 'direct_download')
+      return (
+        (toStringArray(values.AA_MIRROR_URLS) ?? []).some((url) => url.trim()) ||
+        has('AA_MIRROR_URLS')
+      );
+    return source === 'irc' && has('IRC_SERVER') && has('IRC_CHANNEL');
+  });
+  return {
+    provider,
+    sources,
+    settings: { ...values, METADATA_PROVIDER: provider, ONBOARDING_RELEASE_SOURCES: sources },
+  };
+}
 
 interface OnboardingModalProps {
   isOpen: boolean;
@@ -220,7 +261,7 @@ const OnboardingModalSession = ({
   onComplete,
   onShowToast,
 }: OnboardingModalSessionProps) => {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [steps, setSteps] = useState<OnboardingStep[]>([]);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
@@ -265,6 +306,17 @@ const OnboardingModalSession = ({
     return currentStep.fields.filter((field) => isFieldVisible(field, values));
   }, [currentStep, values]);
 
+  const setup = prepareSetup(values);
+  const deferProvider =
+    !setup.provider &&
+    (currentStep?.id === 'hardcover_setup' || currentStep?.id === 'googlebooks_setup');
+  const deferSource =
+    currentStep &&
+    (currentStep.id === 'prowlarr' ||
+      currentStep.id === 'direct_download_setup' ||
+      currentStep.id === 'irc') &&
+    !setup.sources.includes(currentStep.id.replace('_setup', ''));
+  const deferred = deferProvider || deferSource;
   // Handle field value changes
   const handleChange = useCallback((key: string, value: unknown) => {
     setValues((prev) => ({ ...prev, [key]: value }));
@@ -304,7 +356,7 @@ const OnboardingModalSession = ({
   const handleFinish = useCallback(async () => {
     try {
       setIsSaving(true);
-      const result = await saveOnboarding(values);
+      const result = await saveOnboarding(prepareSetup(values).settings);
       if (result.success) {
         onShowToast?.(t('onboarding.complete'), 'success');
         handleClose();
@@ -443,7 +495,9 @@ const OnboardingModalSession = ({
               </div>
               <div>
                 <h2 className="text-lg font-semibold">
-                  {currentStep?.title || t('onboarding.title')}
+                  {currentStep && language === 'nl'
+                    ? (stepNames[currentStep.id] ?? currentStep.title)
+                    : currentStep?.title || t('onboarding.title')}
                 </h2>
                 <p className="text-xs opacity-60">
                   {t('onboarding.step', {
@@ -484,7 +538,8 @@ const OnboardingModalSession = ({
         {/* Content */}
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="min-h-[280px] space-y-5 px-6 py-5">
-            {visibleFields.map((field) => {
+            {visibleFields.map((raw) => {
+              const field = localizeSettingsField(raw, language);
               const isDisabled = 'fromEnv' in field ? (field.fromEnv ?? false) : false;
               return (
                 <FieldWrapper key={field.key} field={field}>
@@ -500,11 +555,32 @@ const OnboardingModalSession = ({
                 </FieldWrapper>
               );
             })}
+            {deferred && (
+              <p
+                className="rounded-lg bg-amber-500/10 p-3 text-sm text-amber-950 dark:text-amber-100"
+                role="status"
+              >
+                {t(deferProvider ? 'onboarding.noMetadata' : 'onboarding.noSource')}
+              </p>
+            )}
+            {isLastStep && (
+              <section className="space-y-2 rounded-lg border border-(--border-muted) p-3 text-sm">
+                <h3 className="font-semibold">{t('onboarding.sourceSummary')}</h3>
+                <p>
+                  {t('onboarding.search')} · {sourceName[setup.provider] ?? t('onboarding.none')}
+                </p>
+                <p>
+                  {t('onboarding.sources')} ·{' '}
+                  {setup.sources.map((source) => sourceName[source]).join(', ') ||
+                    t('onboarding.none')}
+                </p>
+              </section>
+            )}
           </div>
         </div>
 
         {/* Footer */}
-        <div className="flex h-[68px] flex-shrink-0 items-center justify-between border-t border-(--border-muted) px-6 py-4">
+        <div className="flex min-h-[68px] flex-shrink-0 flex-wrap items-center justify-between gap-2 border-t border-(--border-muted) px-4 py-3">
           <div>
             <button
               type="button"
@@ -512,13 +588,13 @@ const OnboardingModalSession = ({
                 void handleSkip();
               }}
               disabled={isSaving || !isFirstStep}
-              className={`rounded-lg px-4 py-2 text-sm font-medium ${isFirstStep ? 'opacity-60 transition-opacity hover:opacity-100' : 'invisible'}`}
+              className={`rounded-lg px-4 py-2 text-sm font-medium ${isFirstStep ? 'opacity-60 transition-opacity hover:opacity-100' : 'hidden'}`}
             >
               {t('onboarding.skip')}
             </button>
           </div>
 
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-2">
             {!isFirstStep && (
               <button
                 type="button"
@@ -570,7 +646,7 @@ const OnboardingModalSession = ({
                 disabled={isSaving}
                 className="flex items-center gap-1 rounded-lg bg-sky-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {t('onboarding.next')}
+                {t(deferred ? 'onboarding.configureLater' : 'onboarding.next')}
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
                   fill="none"

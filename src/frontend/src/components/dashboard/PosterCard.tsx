@@ -13,6 +13,7 @@ interface PosterCardProps {
   badge?: string;
   badgeTone?: PosterBadgeTone;
   progress?: number;
+  progressDetail?: string;
   selectionActive?: boolean;
   inLibrary?: boolean;
   selected?: boolean;
@@ -33,6 +34,7 @@ export const PosterCard = ({
   badge,
   badgeTone = 'violet',
   progress,
+  progressDetail,
   selectionActive = false,
   inLibrary = false,
   selected = false,
@@ -45,7 +47,7 @@ export const PosterCard = ({
         to={to}
         tabIndex={selectionActive ? -1 : undefined}
         aria-label={accessibleName}
-        title={accessibleName}
+        title={progressDetail ? `${accessibleName} · ${progressDetail}` : accessibleName}
         className="block"
       >
         {coverUrl ? (
@@ -74,6 +76,7 @@ export const PosterCard = ({
           {author && <p className="mt-0.5 truncate text-xs text-slate-300">{author}</p>}
         </div>
 
+        {progressDetail && <p className="px-2 pt-2 pb-3 text-xs leading-snug">{progressDetail}</p>}
         {typeof progress === 'number' && (
           <div className="absolute right-0 bottom-0 left-0 h-1.5 bg-black/55">
             <div

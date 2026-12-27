@@ -125,6 +125,7 @@ def register_kobo_pairing_routes(
         )
 
     @blueprint.post("/api/kobo/pair/complete")
+    @blueprint.post("/api/kobo/pair/reserve")
     def complete() -> tuple[Response, int] | Response:
         tls_failure = require_pairing_tls()
         if tls_failure is not None:
@@ -139,9 +140,31 @@ def register_kobo_pairing_routes(
         if label is not None and not isinstance(label, str):
             return jsonify({"error": {"code": "invalid_request"}}), 400
         try:
-            return jsonify(service.complete(session=session, device_label=label))
+            return jsonify(
+                service.complete(
+                    session=session, device_label=label, reserve=request.path.endswith("/reserve")
+                )
+            )
         except PairingError as exc:
             return jsonify({"error": {"code": "invalid_pairing_session", "message": str(exc)}}), 400
+
+    @blueprint.post("/api/kobo/pair/confirm")
+    def confirm() -> tuple[Response, int] | Response:
+        tls_failure = require_pairing_tls()
+        if tls_failure is not None:
+            return tls_failure
+        payload = request.get_json(silent=True)
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("pairing_session"), str)
+            or not isinstance(payload.get("api_endpoint"), str)
+        ):
+            return jsonify({"error": {"code": "invalid_request"}}), 400
+        try:
+            service.confirm(session=payload["pairing_session"], endpoint=payload["api_endpoint"])
+        except PairingError as exc:
+            return jsonify({"error": {"code": "invalid_pairing_session", "message": str(exc)}}), 400
+        return jsonify({"confirmed": True})
 
     @blueprint.delete("/api/kobo/pair/session")
     def revoke_session() -> tuple[Response, int] | Response:

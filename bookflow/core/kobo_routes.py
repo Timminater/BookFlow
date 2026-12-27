@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import secrets
+import sqlite3
 import time
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from flask import Blueprint, Response, jsonify, request, send_file
 from bookflow.core import kobo_discover, kobo_positions, kobo_protocol
 from bookflow.core.file_download_audit import audit_file_download
 from bookflow.core.kepub_converter import KepubConversionError
+from bookflow.core.kobo_delivery import Delivery, collection_change
 from bookflow.core.kobo_services import (
     KoboAuthenticationError,
     KoboCursorError,
@@ -129,6 +131,17 @@ def register_kobo_routes(
         request.environ["bookflow.kobo_token_id"] = authenticated.token_id
         request.environ["bookflow.kobo_registration"] = authenticated.registration_id
         return authenticated.user_id, None
+
+    def mark_deliveries(deliveries: list[Delivery]) -> None:
+        if request.method != "GET" or not deliveries:
+            return
+        try:
+            sync_service.mark_deliveries(
+                token_id=request.environ["bookflow.kobo_token_id"],
+                deliveries=deliveries,
+            )
+        except sqlite3.Error:
+            app.logger.exception("Unable to record Kobo delivery status")
 
     def record_sync_audit(
         *,
@@ -342,7 +355,15 @@ def register_kobo_routes(
             )
             return jsonify({"code": "forbidden", "message": "Kobo is unavailable"}), 403
         payload = []
-        latest = {change["book_id"]: change for change in batch.changes}
+        deliveries = []
+        # A newer progress event supplements an entitlement change. It must
+        # never consume the edition update, including on resumed pages.
+        latest = {
+            change["book_id"]: change for change in batch.changes if change["type"] != "collection"
+        }
+        revised = {
+            change["book_id"] for change in batch.changes if change["type"] in {"upsert", "delete"}
+        }
         for book_id, change in latest.items():
             try:
                 book = sync_service.get_book_metadata(user_id=user_id, book_id=book_id)
@@ -359,8 +380,13 @@ def register_kobo_routes(
                 )
                 continue
             if str(book["file_format"]).lower() not in {"epub", "kepub"}:
+                deliveries.append(
+                    Delivery(
+                        book_id, book["file_id"], "skipped", "unsupported_format", book["revision"]
+                    )
+                )
                 continue
-            progress_only = change["type"] == "progress" and (
+            progress_only = book_id not in revised and (
                 book["first_revision"] <= batch.since_revision
             )
             try:
@@ -370,7 +396,7 @@ def register_kobo_routes(
                     book_id,
                     sync_service.get_reading_state(user_id=user_id, book_id=book_id),
                 )
-            except (KepubConversionError, PathSecurityError) as exc:
+            except (KepubConversionError, PathSecurityError, OSError, KoboEntitlementError) as exc:
                 # Advance the cursor with the batch. Selecting a replacement file
                 # creates a new journal entry and makes the book eligible again.
                 app.logger.warning(
@@ -378,6 +404,17 @@ def register_kobo_routes(
                     book_id,
                     book["file_id"],
                     type(exc).__name__,
+                )
+                deliveries.append(
+                    Delivery(
+                        book_id,
+                        book["file_id"],
+                        "skipped",
+                        "invalid_epub"
+                        if isinstance(exc, KepubConversionError)
+                        else "file_unavailable",
+                        book["revision"],
+                    )
                 )
                 continue
             if progress_only:
@@ -401,7 +438,16 @@ def register_kobo_routes(
                         }
                     }
                 )
+                deliveries.append(
+                    Delivery(book_id, book["file_id"], "offered", revision=book["revision"])
+                )
+        payload.extend(
+            collection_change(change, batch.since_revision)
+            for change in batch.changes
+            if change["type"] == "collection"
+        )
         response = jsonify(payload)
+        mark_deliveries(deliveries)
         response.headers["X-Kobo-Synctoken"] = f"bf1.{batch.cursor}"
         response.headers["X-Kobo-Sync-Mode"] = "delta"
         if batch.has_more:
@@ -454,17 +500,18 @@ def register_kobo_routes(
         try:
             state, progress = kobo_protocol.parse_reading_state(payload, book_identifier, stored)
             locator = None
-            source_file_id = None
+            # Even a percentage or an unrecognised KoboSpan belongs to one
+            # selected edition. Never reuse that anchor after a replacement.
+            book = sync_service.get_book_metadata(user_id=user_id, book_id=book_id)
+            source_file_id = book["file_id"]
             location = (state.get("CurrentBookmark") or {}).get("Location")
             if isinstance(location, dict) and location.get("Type") == "KoboSpan":
-                book = sync_service.get_book_metadata(user_id=user_id, book_id=book_id)
-                _, source, target = device_file(user_id, book["file_id"])
+                _, source, target = device_file(user_id, source_file_id)
                 cfi = kobo_positions.from_kobo(
                     source, target, str(location.get("Source", "")), str(location.get("Value", ""))
                 )
                 if cfi:
                     locator = {"value": cfi, "progression": progress / 100}
-                    source_file_id = book["file_id"]
             # Resolve timestamps atomically with the write, including newer
             # backwards moves and stale offline device submissions.
             stored = sync_service.set_reading_state(
@@ -477,6 +524,8 @@ def register_kobo_routes(
             )
         except KeyError, TypeError, ValueError, AttributeError:
             return jsonify({"code": "invalid_reading_state"}), 400
+        except KepubConversionError, PathSecurityError, OSError:
+            return jsonify({"code": "file_unavailable"}), 404
         except KoboEntitlementError:
             return jsonify({"code": "not_found"}), 404
         date = kobo_protocol.timestamp(stored["updated_at"] if stored else None)
@@ -741,10 +790,15 @@ def register_kobo_routes(
                 return jsonify({"code": "unavailable", "message": "This book has no file yet"}), 409
         return jsonify(kobo_protocol.entitlement(book_id, datetime.now(UTC)))
 
-    @blueprint.get("/<token>/v1/library/tags")
+    @blueprint.get("/<token>/v1/library/tags", strict_slashes=False)
     def device_tags(token: str) -> tuple[Response, int] | Response:
-        _user_id, failure = authenticate(token)
-        return failure if failure is not None else jsonify([])
+        user_id, failure = authenticate(token)
+        if failure is not None:
+            return failure
+        try:
+            return jsonify(sync_service.list_tags(user_id=cast(int, user_id)))
+        except KoboEntitlementError:
+            return jsonify({"code": "forbidden"}), 403
 
     @blueprint.get("/<token>/v1/books/<int:book_id>")
     def book_metadata(token: str, book_id: int) -> tuple[Response, int] | Response:
@@ -836,11 +890,29 @@ def register_kobo_routes(
         user_id = cast(int, user_id)
         try:
             device_book_file, _, path = device_file(user_id, file_id)
+            response = send_file(path, as_attachment=True, download_name=path.name)
         except KoboEntitlementError:
             return jsonify({"code": "not_found", "message": "File not found"}), 404
-        except KepubConversionError, PathSecurityError:
+        except (KepubConversionError, PathSecurityError, OSError) as exc:
+            try:
+                failed_book = sync_service.get_entitled_file(user_id=user_id, file_id=file_id)
+                mark_deliveries(
+                    [
+                        Delivery(
+                            failed_book["book_id"],
+                            file_id,
+                            "skipped",
+                            "invalid_epub"
+                            if isinstance(exc, KepubConversionError)
+                            else "file_unavailable",
+                        )
+                    ]
+                )
+            except KoboEntitlementError:
+                pass
             return jsonify({"code": "file_unavailable", "message": "File is unavailable"}), 404
-        response = send_file(path, as_attachment=True, download_name=path.name)
+        if response.status_code in {200, 206}:
+            mark_deliveries([Delivery(device_book_file["book_id"], file_id, "requested")])
         audit_file_download(
             user_db,
             response,

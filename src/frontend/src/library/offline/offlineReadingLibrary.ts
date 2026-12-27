@@ -1,3 +1,4 @@
+import { createIdempotencyKey } from '../../utils/idempotencyKey';
 import type { OfflineReadingStore } from './offlineReadingStore';
 import type {
   CacheBookInput,
@@ -22,7 +23,7 @@ const defaultProgress = (timestamp: string) => ({
 const normaliseProgress = (progress: ProgressUpdate, timestamp: string) => ({
   locator: progress.locator,
   progression: Math.min(1, Math.max(0, progress.progression)),
-  completed: progress.completed,
+  completed: progress.progression >= 1,
   lastReadAt: progress.lastReadAt ?? timestamp,
 });
 
@@ -70,7 +71,9 @@ export class OfflineReadingLibrary {
     const fetcher = this.fetcher;
     const response = await fetcher(input.contentUrl, { credentials: 'include' });
     if (!response.ok) {
-      throw new Error(`Unable to cache ${input.title}: ${response.status} ${response.statusText}`);
+      throw Object.assign(new Error(`Unable to cache ${input.title}: ${response.statusText}`), {
+        status: response.status,
+      });
     }
     const content = await response.blob();
     return this.cacheBook(
@@ -111,17 +114,14 @@ export class OfflineReadingLibrary {
   ): Promise<CacheReconciliation> {
     const timestamp = this.clock();
     const progress = normaliseProgress(update, timestamp);
-    const existing = await this.store.getBook(accountId, fileId);
-
-    await this.store.putPendingProgress({ accountId, bookId, fileId, ...progress });
-
-    if (!existing) return { evictedFileIds: [], deferredFileIds: [] };
-    if (progress.completed) {
-      // The progress queue remains; only the bulky offline content is removed.
-      await this.store.deleteBook(accountId, fileId);
-      return { evictedFileIds: [fileId], deferredFileIds: [] };
-    }
-    await this.store.putBook({ ...existing, progress, lastAccessedAt: progress.lastReadAt });
+    await this.store.putPendingProgress({
+      accountId,
+      bookId,
+      fileId,
+      actionId: createIdempotencyKey(),
+      ...progress,
+    });
+    // The full file is only released after the server confirms completion.
     return this.reconcile(accountId, protectedFileIds);
   }
 
@@ -138,9 +138,9 @@ export class OfflineReadingLibrary {
     const response = await fetcher(cached.contentUrl, { credentials: 'include', headers });
     if (response.status === 304) return { changed: false, etag: cached.etag };
     if (!response.ok) {
-      throw new Error(
-        `Unable to refresh ${cached.title}: ${response.status} ${response.statusText}`,
-      );
+      throw Object.assign(new Error(`Unable to refresh ${cached.title}: ${response.statusText}`), {
+        status: response.status,
+      });
     }
     const content = await response.blob();
     const etag = response.headers.get('ETag');

@@ -20,6 +20,7 @@ import {
 import type { OfflineBook, OfflineCacheErrorCode, OfflineCacheOutcome } from './types';
 
 interface OfflineReadingApi {
+  readingProgressForBook?: (bookId: number) => Promise<{ progress: V1ReadingProgress }>;
   readingProgress: () => Promise<V1Page<V1ReadingProgress>>;
   book: (bookId: number) => Promise<V1BookDetail>;
 }
@@ -57,7 +58,7 @@ const statusFromError = (error: unknown): number | null => {
 const classifyError = (error: unknown, phase: 'detail' | 'download'): OfflineCacheErrorCode => {
   const status = statusFromError(error);
   if (status === 401 || status === 403) return 'not_entitled';
-  if (status === 404) return phase === 'detail' ? 'detail_unavailable' : 'file_missing';
+  if (status === 404) return phase === 'detail' ? 'not_entitled' : 'file_missing';
   const name = error instanceof Error ? error.name : '';
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (name === 'QuotaExceededError' || message.includes('quota')) return 'storage_quota';
@@ -121,7 +122,7 @@ const saveFailureFingerprints = (accountId: string, fingerprints: ReadonlySet<st
 };
 
 /**
- * Cache candidates oldest-to-newest so the newest activity wins eviction.
+ * Protect the newest available candidates while attempting older fallbacks.
  * Each candidate is isolated: one unavailable file must not block the rest.
  */
 export const syncOfflineContinueReading = async (
@@ -133,19 +134,36 @@ export const syncOfflineContinueReading = async (
 ): Promise<OfflineCacheSyncResult> => {
   const page = await api.readingProgress();
   const candidates = selectOfflineReadingCandidates(page.items);
-  const desiredBookIds = new Set<number>();
+  const previous = await library.listContinueReading(accountId);
+  const pendingIds = new Set(
+    (await store.listPendingProgress(accountId)).map((item) => item.fileId),
+  );
   const desiredFileIds = new Set<number>();
+  const protectedIds = () => new Set([...protectedFileIds(), ...desiredFileIds, ...pendingIds]);
   const outcomes: OfflineCacheOutcome[] = [];
   let fulfilled = 0;
 
   /* oxlint-disable no-await-in-loop -- deterministic cache eviction requires ordered writes */
-  for (const progress of candidates.toReversed()) {
+  for (const progress of candidates) {
     if (fulfilled >= MAX_OFFLINE_BOOKS) break;
     let detail: V1BookDetail;
     try {
       detail = await api.book(progress.book_id);
     } catch (error) {
       const errorCode = classifyError(error, 'detail');
+      const existing = previous.find((entry) => entry.bookId === progress.book_id);
+      if (existing && !isPermanent(errorCode)) {
+        desiredFileIds.add(existing.fileId);
+        fulfilled += 1;
+        outcomes.push({
+          bookId: progress.book_id,
+          fileId: existing.fileId,
+          title: existing.title,
+          status: 'kept_existing_copy',
+          errorCode,
+        });
+        continue;
+      }
       outcomes.push({
         bookId: progress.book_id,
         fileId: progress.file_id ?? null,
@@ -159,13 +177,14 @@ export const syncOfflineContinueReading = async (
       detail.files.find(
         (entry) => entry.id === progress.file_id && canReadInBrowser(entry.file_format),
       ) ?? detail.files.find((entry) => canReadInBrowser(entry.file_format));
-    if (!file) {
+    if (!detail.entitled || !file) {
+      const missing = detail.files.length ? 'unsupported_format' : 'file_missing';
       outcomes.push({
         bookId: progress.book_id,
         fileId: progress.file_id ?? null,
         title: detail.book.title,
         status: 'permanently_ineligible',
-        errorCode: detail.files.length ? 'unsupported_format' : 'file_missing',
+        errorCode: !detail.entitled ? 'not_entitled' : missing,
       });
       continue;
     }
@@ -176,6 +195,17 @@ export const syncOfflineContinueReading = async (
       author: detail.book.author,
       format: file.file_format,
     });
+    // Only selected books need the expensive legacy Kobo-to-CFI conversion.
+    let resolved = progress;
+    if (
+      progress.source === 'kobo' &&
+      !progress.locator &&
+      !progress.file_id &&
+      api.readingProgressForBook
+    ) {
+      const current = await api.readingProgressForBook(progress.book_id).catch(() => null);
+      if (current && current.progress.revision >= progress.revision) resolved = current.progress;
+    }
     const metadata = {
       accountId,
       bookId: progress.book_id,
@@ -185,12 +215,13 @@ export const syncOfflineContinueReading = async (
       format: file.file_format,
       coverUrl: detail.book.cover_url,
       contentUrl: readerFile.contentUrl,
-      progress: progressFromV1(progress),
+      progress: progressFromV1(resolved, file.id),
     };
+    const keep = new Set([...protectedIds(), file.id]);
     try {
       const cached = await library.getBook(accountId, file.id);
       if (cached) {
-        await library.cacheBook({ ...cached, ...metadata }, protectedFileIds());
+        await library.cacheBook({ ...cached, ...metadata }, keep);
         try {
           await library.refreshBook(accountId, file.id);
           outcomes.push({
@@ -202,8 +233,17 @@ export const syncOfflineContinueReading = async (
           });
         } catch (error) {
           const errorCode = classifyError(error, 'download');
-          // cacheBook has already safely retained the old complete Blob.
-          desiredBookIds.add(progress.book_id);
+          if (isPermanent(errorCode)) {
+            await store.deleteBook(accountId, file.id);
+            outcomes.push({
+              bookId: metadata.bookId,
+              fileId: file.id,
+              title: metadata.title,
+              status: 'permanently_ineligible',
+              errorCode,
+            });
+            continue;
+          }
           desiredFileIds.add(file.id);
           fulfilled += 1;
           outcomes.push({
@@ -216,7 +256,7 @@ export const syncOfflineContinueReading = async (
           continue;
         }
       } else {
-        await library.downloadAndCache(metadata, protectedFileIds());
+        await library.downloadAndCache(metadata, keep);
         outcomes.push({
           bookId: metadata.bookId,
           fileId: metadata.fileId,
@@ -225,7 +265,6 @@ export const syncOfflineContinueReading = async (
           errorCode: null,
         });
       }
-      desiredBookIds.add(progress.book_id);
       desiredFileIds.add(file.id);
       fulfilled += 1;
     } catch (error) {
@@ -242,14 +281,12 @@ export const syncOfflineContinueReading = async (
   /* oxlint-enable no-await-in-loop */
 
   const cachedBooks = await library.listContinueReading(accountId);
+  const revoked = new Set(
+    outcomes.filter((item) => item.errorCode === 'not_entitled').map((item) => item.bookId),
+  );
   await Promise.all(
     cachedBooks
-      .filter(
-        (book) =>
-          !desiredFileIds.has(book.fileId) &&
-          !desiredBookIds.has(book.bookId) &&
-          !protectedFileIds().has(book.fileId),
-      )
+      .filter((book) => revoked.has(book.bookId) || !protectedIds().has(book.fileId))
       .map((book) => store.deleteBook(accountId, book.fileId)),
   );
   return {

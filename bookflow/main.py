@@ -108,7 +108,7 @@ from bookflow.core.user_db import UserDB
 from bookflow.core.utils import normalize_base_path
 from bookflow.core.v1_api import V1Actor, register_v1_api
 from bookflow.core.web_push import VapidWebPushTransport, WebPushService
-from bookflow.core.web_push_events import enqueue_admin_web_push
+from bookflow.core.web_push_events import enqueue_admin_web_push, enqueue_web_push
 from bookflow.core.web_push_routes import register_web_push_routes
 from bookflow.download import orchestrator as backend
 from bookflow.release_sources import Release, SourceUnavailableError, get_source_display_name
@@ -416,14 +416,12 @@ try:
             return timedelta(hours=max(1, min(168, hours)))
 
         def _schedule_monitor_push(user_id: int, payload: dict[str, Any]) -> None:
-            platform_jobs.enqueue(
-                job_key=f"web-push:monitor:{payload['monitor_id']}:{payload['book_id']}",
-                job_type="send_web_push",
-                payload={
-                    "user_id": user_id,
-                    "event_type": "monitor.discovery",
-                    "payload": payload,
-                },
+            enqueue_web_push(
+                _user_db_path,
+                user_id=user_id,
+                event_type="monitor.discovery",
+                payload=payload,
+                event_key=f"monitor:{payload['monitor_id']}:{payload['book_id']}",
             )
 
         def _deliver_web_push(payload: dict[str, Any]) -> None:
@@ -440,6 +438,8 @@ try:
                 user_id=user_id,
                 event_type=event_type,
                 payload=event_payload,
+                subscription_id=payload.get("subscription_id"),
+                event_id=payload.get("event_id"),
             )
 
         monitor_runtime = MonitorRuntime(
@@ -525,7 +525,7 @@ try:
                 scheduled += 1
             if backup_service.daily_backup_due(now):
                 platform_jobs.enqueue(
-                    job_key=f"daily-backup:{now.strftime('%Y%m%d')}",
+                    job_key=f"daily-backup:{now.strftime('%Y%m%d')}:{backup_service.last_record_id()}",
                     job_type="create_daily_backup",
                     payload={},
                     run_at=now,
@@ -1258,7 +1258,12 @@ def enforce_browser_mutation_origin() -> Response | tuple[Response, int] | None:
         and (
             request.blueprint == "kobo_mvp"
             or request.endpoint
-            in {"kobo_pairing.claim", "kobo_pairing.complete", "kobo_pairing.revoke_session"}
+            in {
+                "kobo_pairing.claim",
+                "kobo_pairing.complete",
+                "kobo_pairing.confirm",
+                "kobo_pairing.revoke_session",
+            }
         )
     ):
         return None
@@ -3120,6 +3125,11 @@ def api_auth_check() -> Response | tuple[Response, int]:
             "auth_mode": auth_mode,
             "is_admin": is_admin if is_authenticated else False,
             "username": session.get("user_id") if is_authenticated else None,
+            "reader_account": (
+                f"user:{session['db_user_id']}"
+                if is_authenticated and session.get("db_user_id")
+                else None
+            ),
             "display_name": display_name,
             "library_capability": library_capability,
         }

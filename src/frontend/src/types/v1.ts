@@ -15,6 +15,13 @@ export interface V1Page<T> {
 }
 
 export interface V1ReadingProgress {
+  previous_positions?: {
+    file_id: number;
+    locator: string;
+    progression: number;
+    source: string;
+    read_at: string;
+  }[];
   book_id: number;
   progress: number;
   progression?: number;
@@ -328,7 +335,7 @@ export interface V1BookDetail {
         next_search_at: string | null;
       })
     | null;
-  kobo: { desired_state: 'active' | 'deleted'; revision: number } | null;
+  kobo: { desired_state: 'active' | 'deleted'; revision: number; source?: string } | null;
 }
 
 export interface V1Request {

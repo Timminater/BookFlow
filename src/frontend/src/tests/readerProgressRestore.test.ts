@@ -79,10 +79,17 @@ describe('reader progress restore selection', () => {
       },
     });
 
-    saveReaderLocator(7, 36, { value: 'page:36', progression: 0.5 });
+    saveReaderLocator('a', 7, 36, { value: 'page:36', progression: 0.5 });
 
-    expect(loadReaderLocator(7, 36)).toMatchObject({ value: 'page:36', progression: 0.5 });
-    expect(loadReaderLocator(7, 37)).toBeNull();
+    expect(loadReaderLocator('a', 7, 36)).toMatchObject({ value: 'page:36', progression: 0.5 });
+    expect(loadReaderLocator('a', 7, 37)).toBeNull();
+    values.set(
+      'bookflow-reader-locator-v1:7:36',
+      JSON.stringify({ value: 'old', progression: 0.99 }),
+    );
+    expect(loadReaderLocator('b', 7, 36)).toBeNull();
+    saveReaderLocator('b', 7, 36, { value: 'page:20', progression: 0.2 });
+    expect(loadReaderLocator('a', 7, 36)?.progression).toBe(0.5);
   });
 
   it('keeps server percentage but drops an exact locator from another file', async () => {

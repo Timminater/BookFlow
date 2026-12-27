@@ -286,6 +286,7 @@ export interface AuthResponse {
 export type LibraryCapability = 'download-capable' | 'request-only';
 
 export interface AuthCheckResponse extends AuthResponse {
+  reader_account?: string | null;
   library_capability: LibraryCapability | null;
 }
 

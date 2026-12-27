@@ -9,12 +9,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 from bookflow.core.durable_jobs import DurableJobService
 from bookflow.core.notifications import notify_personal_event
 from bookflow.core.web_push import SUPPORTED_PUSH_EVENTS
+
+
+def push_configured() -> bool:
+    return all(
+        os.environ.get(key, "").strip()
+        for key in ("VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT")
+    )
 
 
 def enqueue_web_push(
@@ -36,18 +45,34 @@ def enqueue_web_push(
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     digest = hashlib.sha256(f"{user_id}\0{event_type}\0{event_key}".encode()).hexdigest()[:32]
     try:
-        DurableJobService(database_path).enqueue(
-            job_key=f"web-push:{event_type}:{digest}",
-            job_type="send_web_push",
-            payload={"user_id": user_id, "event_type": event_type, "payload": json.loads(encoded)},
-            max_attempts=3,
-        )
         notify_personal_event(
             database_path,
             user_id=user_id,
             event_type=event_type,
             payload=json.loads(encoded),
         )
+        if not push_configured():
+            return
+        with closing(sqlite3.connect(database_path)) as conn:
+            ids = conn.execute(
+                """SELECT id FROM push_subscriptions WHERE user_id=? AND revoked_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM notification_rules WHERE user_id=? AND event_type=? AND enabled=0)""",
+                (user_id, user_id, event_type),
+            ).fetchall()
+        jobs = DurableJobService(database_path)
+        for (subscription_id,) in ids:
+            jobs.enqueue(
+                job_key=f"web-push:{event_type}:{digest}:{subscription_id}",
+                job_type="send_web_push",
+                payload={
+                    "user_id": user_id,
+                    "event_type": event_type,
+                    "payload": json.loads(encoded),
+                    "subscription_id": subscription_id,
+                    "event_id": digest,
+                },
+                max_attempts=3,
+            )
     except sqlite3.Error:
         if retry_errors:
             raise

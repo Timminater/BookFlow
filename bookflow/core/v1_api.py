@@ -13,7 +13,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from flask import Blueprint, Flask, Response, g, jsonify, request, send_file
 
-from bookflow.core import kobo_positions
+from bookflow.core import book_inspection, kobo_positions
 from bookflow.core.attempt_service import (
     CandidateRetryConflictError,
     CandidateRetryNotFoundError,
@@ -56,7 +56,10 @@ from bookflow.core.request_workflow_service import (
     RequestWorkflowService,
 )
 from bookflow.core.search_service import SearchService, SearchServiceError
-from bookflow.core.web_push_events import enqueue_web_push
+from bookflow.core.series_next import next_in_series
+from bookflow.core.smart_shelves import change_shelf, library_filter, list_shelves
+from bookflow.core.web_push_events import enqueue_web_push, push_configured
+from bookflow.metadata_providers import get_enabled_providers, get_provider_monitoring_capabilities
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -303,6 +306,24 @@ def register_v1_api(
                 },
             },
             "paths": {
+                "/api/v1/admin/inspections": {
+                    "get": {"summary": "File reports and stalled downloads"}
+                },
+                "/api/v1/admin/inspections/{fileId}": {
+                    "post": {"summary": "Recheck an EPUB or resolve reports"}
+                },
+                "/api/v1/admin/inbox": {"get": {"summary": "Review pending local EPUB imports"}},
+                "/api/v1/admin/backups/storage": {
+                    "get": {"summary": "Backup storage and recoverability"}
+                },
+                "/api/v1/library/shelves": {
+                    "get": {"summary": "List personal shelves"},
+                    "post": {"summary": "Preview or confirm a shelf change"},
+                },
+                "/api/v1/library/next-in-series": {"get": {"summary": "Suggest the next volume"}},
+                "/api/v1/library/next-in-series/{bookId}": {
+                    "delete": {"summary": "Hide this suggestion"}
+                },
                 "/api/v1/library/books": {
                     "get": {"summary": "List books on the personal library shelf"}
                 },
@@ -374,6 +395,12 @@ def register_v1_api(
                 "/api/v1/users/me/kobo-token/{tokenId}": {
                     "delete": {"summary": "Revoke a Kobo device token"}
                 },
+                "/api/v1/users/me/kobo-delivery": {
+                    "get": {"summary": "Check delivery status for the current Kobo pairing"}
+                },
+                "/api/v1/users/me/kobo-books/{bookId}/retry": {
+                    "post": {"summary": "Re-offer a selected book to the paired Kobo"}
+                },
                 "/api/v1/users/me/kobo-books/{bookId}": {
                     "put": {"summary": "Add or update a Kobo shelf book"},
                     "delete": {"summary": "Remove a Kobo shelf book"},
@@ -433,6 +460,10 @@ def register_v1_api(
                     "get": {"summary": "Report no available firmware upgrade to a configured Kobo"}
                 },
                 "/api/kobo/pair/claim": {"post": {"summary": "Claim a one-time pairing code"}},
+                "/api/kobo/pair/reserve": {
+                    "post": {"summary": "Reserve an inactive token before writing the Kobo"}
+                },
+                "/api/kobo/pair/confirm": {"post": {"summary": "Activate a verified Kobo pairing"}},
                 "/api/kobo/pair/complete": {
                     "post": {"summary": "Complete pairing and issue a Kobo token"}
                 },
@@ -553,6 +584,8 @@ def register_v1_api(
             "/api/kobo/firmware/check",
             "/api/kobo/pair/claim",
             "/api/kobo/pair/complete",
+            "/api/kobo/pair/reserve",
+            "/api/kobo/pair/confirm",
             "/api/kobo/pair/session",
         }
         for path, path_item in spec["paths"].items():
@@ -1416,6 +1449,10 @@ def register_v1_api(
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return error("invalid_progress", "Request body must be an object", 400)
+        # Browser cookies are shared across tabs. An old offline queue may
+        # only update the account it was originally written under.
+        if "reader_account" in payload and payload["reader_account"] != f"user:{actor.user_id}":
+            return error("reader_account_changed", "Reader account has changed", 409)
         raw_progress = payload.get("progress")
         raw_progression = payload.get("progression")
         if raw_progression is not None:
@@ -1525,6 +1562,52 @@ def register_v1_api(
             }
         )
 
+    @blueprint.get("/library/shelves")
+    @require_actor()
+    def personal_shelves() -> Response:
+        with connect() as conn:
+            return jsonify({"items": list_shelves(conn, g.v1_actor.user_id)})
+
+    @blueprint.post("/library/shelves")
+    @require_actor()
+    def modify_personal_shelf() -> Response | tuple[Response, int]:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return error("invalid_shelf", "Expected a shelf", 400)
+        try:
+            with connect() as conn:
+                return jsonify(change_shelf(conn, g.v1_actor.user_id, data))
+        except ValueError, sqlite3.IntegrityError:
+            return error(
+                "invalid_shelf", "Check the name, filters and current version of this shelf", 409
+            )
+
+    @blueprint.get("/library/next-in-series")
+    @require_actor()
+    def series_recommendations() -> Response:
+        with connect() as conn:
+            items = next_in_series(conn, g.v1_actor.user_id)
+        provider = next(
+            (
+                p
+                for p in get_enabled_providers()
+                if "series" in get_provider_monitoring_capabilities(p)
+            ),
+            None,
+        )
+        return jsonify({"items": items, "provider": provider})
+
+    @blueprint.delete("/library/next-in-series/<int:book_id>")
+    @require_actor()
+    def dismiss_series(book_id: int) -> Response:
+        with connect() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO dismissed_series(user_id,book_id)
+                SELECT user_id,book_id FROM user_library WHERE user_id=? AND book_id=?""",
+                (g.v1_actor.user_id, book_id),
+            )
+        return jsonify({"ok": True})
+
     @blueprint.get("/library/books")
     @require_actor()
     def library_books() -> Response | tuple[Response, int]:
@@ -1541,53 +1624,31 @@ def register_v1_api(
                 return error("invalid_library_query", "Invalid file_state filter", 400)
             if shelf not in {"", "kobo"}:
                 return error("invalid_library_query", "Invalid library shelf", 400)
-            clauses = [
-                """EXISTS (SELECT 1 FROM user_library ul
-                    WHERE ul.book_id = books.id AND ul.user_id = ?)"""
-            ]
-            where_params: list[Any] = [actor.user_id]
+            where_sql, where_params = library_filter(
+                actor.user_id,
+                {
+                    "q": request.args.get("q", ""),
+                    "file_state": file_state,
+                    "format": file_format,
+                    "reading": request.args.get("reading", ""),
+                },
+            )
             if shelf == "kobo":
-                clauses.append(
-                    """EXISTS (SELECT 1 FROM user_kobo_books shelf_ukb
+                where_sql += """ AND EXISTS (SELECT 1 FROM user_kobo_books shelf_ukb
                         WHERE shelf_ukb.book_id = books.id
                           AND shelf_ukb.user_id = ?
                           AND shelf_ukb.desired_state = 'active')"""
-                )
                 where_params.append(actor.user_id)
-            joins = ""
-            query = (request.args.get("q") or "").strip()
-            if query:
-                terms = [token.replace('"', '""') for token in query.split() if token]
-                if terms:
-                    joins = " INNER JOIN books_fts ON books_fts.rowid = books.id"
-                    clauses.append("books_fts MATCH ?")
-                    where_params.append(" AND ".join(f'"{term}"*' for term in terms))
-            entitled_file = """EXISTS (
-                SELECT 1 FROM book_files filter_bf
-                JOIN user_file_entitlements filter_ufe ON filter_ufe.file_id = filter_bf.id
-                WHERE filter_bf.book_id = books.id AND filter_ufe.user_id = ?
-                  AND filter_bf.import_status = 'imported'"""
-            if file_format:
-                entitled_file += " AND LOWER(filter_bf.file_format) = LOWER(?)"
-            entitled_file += ")"
-            if file_state != "all" or file_format:
-                clauses.append(
-                    entitled_file if file_state != "needs-files" else f"NOT {entitled_file}"
-                )
-                where_params.append(actor.user_id)
-                if file_format:
-                    where_params.append(file_format)
             order = {
                 "recent": "library_added_at IS NULL, library_added_at DESC, books.id DESC",
                 "title": "books.title COLLATE NOCASE, books.id",
                 "author": "books.author COLLATE NOCASE, books.title COLLATE NOCASE, books.id",
                 "year": "books.publish_year IS NULL, books.publish_year DESC, books.title COLLATE NOCASE, books.id",
             }[sort]
-            where_sql = " AND ".join(clauses)
             with connect() as conn:
                 total = int(
                     conn.execute(
-                        f"SELECT COUNT(DISTINCT books.id) FROM books{joins} WHERE {where_sql}",  # noqa: S608
+                        f"SELECT COUNT(DISTINCT books.id) FROM books WHERE {where_sql}",  # noqa: S608
                         where_params,
                     ).fetchone()[0]
                 )
@@ -1621,7 +1682,7 @@ def register_v1_api(
                                SELECT ukb.desired_state FROM user_kobo_books ukb
                                WHERE ukb.book_id = books.id AND ukb.user_id = ?
                            ) AS kobo_state
-                    FROM books{joins}
+                    FROM books
                     WHERE {where_sql}
                     ORDER BY {order}
                     LIMIT ? OFFSET ?
@@ -1738,6 +1799,21 @@ def register_v1_api(
     @require_actor()
     def report_incorrect_library_file(book_id: int, file_id: int) -> tuple[Response, int]:
         actor: V1Actor = g.v1_actor
+        payload = request.get_json(silent=True) if request.is_json else {}
+        if not isinstance(payload, dict) or payload.get("reason", "wrong") not in (
+            "open",
+            "metadata",
+            "kobo",
+            "wrong",
+        ):
+            return error("invalid_reason", "Select a problem", 400)
+        if payload.get("reason", "wrong") != "wrong":
+            with connect() as conn:
+                if not book_inspection.report_problem(
+                    conn, actor.user_id, book_id, file_id, payload["reason"]
+                ):
+                    return error("not_found", "File unavailable", 404)
+            return jsonify({"reported": True, "replacement": False}), 202
         try:
             result = replace_incorrect_file(
                 db_path, user_id=actor.user_id, book_id=book_id, file_id=file_id
@@ -2011,6 +2087,53 @@ def register_v1_api(
         enqueue_request_status(dict(updated))
         return jsonify({"request_id": request_id, "status": "rejected"}), 202
 
+    @blueprint.get("/admin/inspections")
+    @require_actor(admin=True)
+    def inspection_list() -> Response:
+        with connect() as conn:
+            data = book_inspection.operations(conn, request.args.get("q", "").strip()[:300])
+            return jsonify({**data, "push_configured": push_configured()})
+
+    @blueprint.get("/admin/inbox")
+    @require_actor(admin=True)
+    def inbox_list() -> Response:
+        with connect() as conn:
+            return jsonify(
+                {
+                    "items": book_inspection.inbox_entries(
+                        conn, import_root, max(0, request.args.get("offset", 0, type=int))
+                    )
+                }
+            )
+
+    @blueprint.post("/admin/inspections/<int:file_id>")
+    @require_actor(admin=True)
+    def recheck_epub(file_id: int) -> Response | tuple[Response, int]:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT storage_path,file_format,sha256 FROM book_files WHERE id=? AND import_status='imported'",
+                (file_id,),
+            ).fetchone()
+            if row is None:
+                return error("not_found", "File unavailable", 404)
+            if (request.get_json(silent=True) or {}) == {"resolve": True}:
+                conn.execute(
+                    "UPDATE book_file_feedback SET resolved_at=CURRENT_TIMESTAMP WHERE file_id=? AND resolved_at IS NULL",
+                    (file_id,),
+                )
+                return jsonify({"resolved": True})
+            if resolve_file_path is None or row["file_format"] not in ("epub", "kepub"):
+                return error("file_unavailable", "No EPUB to inspect", 409)
+            try:
+                path = resolve_file_path(row["storage_path"])
+                info = book_inspection.inspect_epub(path)
+                if book_inspection.file_digest(path) != row["sha256"]:
+                    info = {"result": "invalid", "detail": "changed"}
+            except OSError, ValueError, PathSecurityError:
+                info = {"result": "invalid", "detail": "unavailable"}
+            book_inspection.record_inspection(conn, file_id, info)
+            return jsonify(info)
+
     @blueprint.post("/admin/catalog/books/<int:book_id>/files")
     @require_actor(admin=True)
     def upload_catalog_epub(book_id: int) -> tuple[Response, int] | Response:
@@ -2021,9 +2144,20 @@ def register_v1_api(
         if request.content_length is not None and request.content_length > max_upload_bytes + 65536:
             return error("file_too_large", "EPUB files may not exceed 100 MiB", 413)
         upload = request.files.get("file")
-        if upload is None or not upload.filename:
+        inbox = request.get_json(silent=True) if request.is_json else None
+        entry: Path | None = None
+        if (
+            isinstance(inbox, dict)
+            and isinstance(inbox.get("name"), str)
+            and isinstance(inbox.get("digest"), str)
+        ):
+            try:
+                entry = book_inspection.inbox_file(import_root, inbox["name"])
+            except ValueError, PathSecurityError, OSError:
+                return error("entry_unavailable", "Inbox item unavailable", 409)
+        elif upload is None or not upload.filename:
             return error("file_required", "An EPUB file is required", 400)
-        if Path(upload.filename).suffix.casefold() != ".epub":
+        elif Path(upload.filename).suffix.casefold() != ".epub":
             return error("invalid_epub", "The uploaded file must use the .epub extension", 400)
         with connect() as conn:
             if conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone() is None:
@@ -2041,15 +2175,28 @@ def register_v1_api(
             ) as temporary:
                 temporary_path = Path(temporary.name)
                 total = 0
-                while chunk := upload.stream.read(1024 * 1024):
-                    total += len(chunk)
-                    if total > max_upload_bytes:
-                        return error("file_too_large", "EPUB files may not exceed 100 MiB", 413)
-                    temporary.write(chunk)
+                with ExitStack() as stack:
+                    if entry is not None:
+                        source = stack.enter_context(entry.open("rb"))
+                    elif upload is not None:
+                        source = upload.stream
+                    else:
+                        return error("file_required", "An EPUB file is required", 400)
+                    while chunk := source.read(1024 * 1024):
+                        total += len(chunk)
+                        if total > max_upload_bytes:
+                            return error("file_too_large", "EPUB files may not exceed 100 MiB", 413)
+                        temporary.write(chunk)
                 temporary.flush()
                 os.fsync(temporary.fileno())
             if total == 0:
                 return error("invalid_epub", "The uploaded EPUB is empty", 400)
+            if (
+                entry is not None
+                and isinstance(inbox, dict)
+                and book_inspection.file_digest(temporary_path) != inbox.get("digest")
+            ):
+                return error("entry_changed", "Review the changed file again", 409)
             validate_epub_container(temporary_path, "Uploaded EPUB")
             imported = import_service.publish_and_register_imported_file(
                 book_id=book_id,
