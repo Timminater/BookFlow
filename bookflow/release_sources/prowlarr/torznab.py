@@ -11,6 +11,8 @@ from typing import Any
 from defusedxml import ElementTree as DefusedElementTree
 from defusedxml.common import DefusedXmlException
 
+from bookflow.release_sources.prowlarr.metadata import FORMAT_FIELDS, LANGUAGE_FIELDS
+
 
 def _local_name(tag: str) -> str:
     """Return tag name without namespace."""
@@ -60,18 +62,25 @@ def _strip_author_from_title(title: str, author: str | None) -> str:
     return title
 
 
-def parse_torznab_xml(xml_text: str) -> list[dict[str, Any]]:
+def parse_torznab_xml(xml_text: str, *, strict: bool = False) -> list[dict[str, Any]]:
     """Parse a Torznab/Newznab XML response into Prowlarr-like result dicts.
 
     This keeps the parsed shape close to Prowlarr's JSON search results.
     """
-    if not xml_text or not xml_text.strip():
+    try:
+        root = DefusedElementTree.fromstring(xml_text or "")
+    except DefusedElementTree.ParseError, DefusedXmlException:
+        if strict:
+            raise ValueError("Invalid Torznab XML") from None
         return []
 
-    try:
-        root = DefusedElementTree.fromstring(xml_text)
-    except DefusedElementTree.ParseError, DefusedXmlException:
-        return []
+    # A Newznab API error can arrive as HTTP 200, even for an invalid API key.
+    if strict and (
+        _local_name(root.tag) != "rss"
+        or root.find("channel") is None
+        or any(_local_name(el.tag) == "error" for el in root.iter())
+    ):
+        raise ValueError("Torznab search did not return a valid feed")
 
     items = root.findall(".//item")
     results: list[dict[str, Any]] = []
@@ -115,6 +124,13 @@ def parse_torznab_xml(xml_text: str) -> list[dict[str, Any]]:
         # Collect torznab/newznab attr elements (namespaced).
         attrs: dict[str, str] = {}
         tags: list[str] = []
+        # Preserve repeated fields so a conflicting value cannot silently win.
+        # Never take language from the feed/channel or format from the enclosure.
+        metadata: dict[str, list[str]] = {}
+        for field in item:
+            key = _local_name(field.tag).casefold()
+            if key in (LANGUAGE_FIELDS | FORMAT_FIELDS) and field.text:
+                metadata.setdefault(key, []).append(field.text.strip())
         for el in item.iter():
             if _local_name(el.tag) != "attr":
                 continue
@@ -127,6 +143,9 @@ def parse_torznab_xml(xml_text: str) -> list[dict[str, Any]]:
                 continue
             if value:
                 attrs[name] = value
+                key = name.casefold()
+                if key in (LANGUAGE_FIELDS | FORMAT_FIELDS):
+                    metadata.setdefault(key, []).append(value)
 
         seeders = _coerce_int(attrs.get("seeders"))
         peers = _coerce_int(attrs.get("peers"))
@@ -163,6 +182,10 @@ def parse_torznab_xml(xml_text: str) -> list[dict[str, Any]]:
                 # Optional richer fields (not available via JSON search)
                 "author": author,
                 "bookTitle": book_title,
+                **{
+                    key: values[0] if len(values) == 1 else values
+                    for key, values in metadata.items()
+                },
                 "downloadVolumeFactor": download_volume_factor,
                 "uploadVolumeFactor": upload_volume_factor,
                 # Pass through all torznab attributes for tooltip display

@@ -323,12 +323,21 @@ def test_keeps_sparse_lgli_row(monkeypatch):
 def test_search_books_filters_locally_when_path_language_enabled(monkeypatch):
     dd = _patch_path_language(monkeypatch)
     monkeypatch.setattr(dd.network, "get_aa_base_url", lambda: "https://mirror.example")
-    monkeypatch.setattr(dd.network, "AAMirrorSelector", lambda: object())
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        dd.network,
+        "AAMirrorSelector",
+        lambda: SimpleNamespace(current_base="https://mirror.example"),
+    )
 
     captured_url: dict[str, str] = {}
     captured_bypasser_fallback: list[bool] = []
 
-    def _fake_html_get_page(url: str, selector, allow_bypasser_fallback=False):
+    def _fake_html_get_page(
+        url: str, selector, allow_bypasser_fallback=False, *, raise_on_missing=False
+    ):
+        assert raise_on_missing
         del selector
         captured_url["url"] = url
         captured_bypasser_fallback.append(allow_bypasser_fallback)

@@ -8,7 +8,6 @@ release-source and coordinator adapters plus a small, stoppable worker.
 
 from __future__ import annotations
 
-import base64
 import json
 import sqlite3
 import threading
@@ -21,19 +20,33 @@ from typing import Any
 
 from bookflow.core.attempt_policy import DEFAULT_RETRY_DELAYS, FailureCode, FailureDisposition
 from bookflow.core.attempt_service import AttemptService, DownloadAdapter
-from bookflow.core.catalog_service import CatalogService
-from bookflow.core.catalog_storage_lease import (
-    CatalogStorageLeaseError,
-)
+from bookflow.core.book_matcher import normalize_isbn
+from bookflow.core.catalog_service import CatalogService, RejectedImportError, check_import_size
 from bookflow.core.durable_jobs import DurableJobService
 from bookflow.core.file_store import FileStore
-from bookflow.core.kepub_converter import validate_epub_container
-from bookflow.core.path_security import resolve_library_file
-from bookflow.core.release_candidates import ReleaseCandidate, ReleaseProfile
+from bookflow.core.kepub_converter import KepubConversionError, validate_epub_container
+from bookflow.core.path_security import PathSecurityError, resolve_library_file
+from bookflow.core.release_candidates import (
+    ReleaseCandidate,
+    ReleaseProfile,
+    decode_source_reference,
+    encode_source_reference,
+    evaluate_candidate,
+    normalize_release_text,
+)
 from bookflow.core.release_profile_service import release_profile_from_snapshot
 from bookflow.core.request_scheduler import RequestScheduler
-from bookflow.core.search_plan import build_release_search_plan
-from bookflow.core.search_service import SearchService
+from bookflow.core.request_workflow_service import (
+    ADD_TO_KOBO_JOB,
+    BOOK_AVAILABLE_JOB,
+    RequestWorkflowError,
+)
+from bookflow.core.search_plan import ReleaseSearchPlan, build_release_search_plan
+from bookflow.core.search_service import (
+    SearchService,
+    blocked_fingerprints,
+    safe_detection_metadata,
+)
 from bookflow.core.web_push_events import enqueue_web_push
 from bookflow.metadata_providers import BookMetadata
 from bookflow.release_sources import Release, get_source, list_available_sources
@@ -43,35 +56,46 @@ RetryDownload = Callable[..., tuple[bool, str | None]]
 KoboFulfilment = Callable[[int, int, int], None]
 
 
-def encode_source_reference(source: str, source_id: str) -> str:
-    """Encode a source-native identifier without storing a download URL.
-
-    The value is opaque to API consumers, URL-safe, and constrained to the
-    character set accepted by ``SearchService``.  It is not a credential or a
-    signed authorization token; the selected source remains authoritative when
-    it resolves the identifier during download.
-    """
-    if not source or not source_id:
-        raise ValueError("source and source_id are required")
-    encoded = base64.urlsafe_b64encode(source_id.encode("utf-8")).rstrip(b"=").decode("ascii")
-    reference = f"source:{source}:{encoded}"
-    if len(reference) > 256:
-        raise ValueError("source_id reference is too long")
-    return reference
+class AmbiguousDownloadError(ValueError):
+    """Multiple plausible files require an explicit choice."""
 
 
-def decode_source_reference(reference: object, *, expected_source: str) -> str:
-    """Decode and validate one opaque source-id reference."""
-    if not isinstance(reference, str):
-        raise TypeError("candidate has no source reference")
-    prefix = f"source:{expected_source}:"
-    if not reference.startswith(prefix):
-        raise ValueError("candidate source reference does not match its source")
-    encoded = reference.removeprefix(prefix)
-    try:
-        return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ValueError("invalid source reference") from exc
+def select_downloaded_file(
+    paths: list[str],
+    *,
+    root: Path,
+    title: str,
+    formats: tuple[str, ...],
+    max_size_bytes: int | None,
+) -> Path:
+    """Prefer a matching title and the selected format. Preserve all originals."""
+    expected = normalize_release_text(title)
+    ranked: dict[Path, tuple[int, int]] = {}
+    problem: Exception | None = None
+    for raw_path in paths:
+        suffix = Path(raw_path).suffix.lstrip(".").lower()
+        if suffix not in formats:
+            continue
+        try:
+            path = resolve_library_file(raw_path, allowed_roots=(root,))
+            check_import_size(path.stat().st_size, max_size_bytes)
+            if suffix in {"epub", "kepub"}:
+                validate_epub_container(path, "Downloaded EPUB")
+        except (OSError, PathSecurityError, KepubConversionError, RejectedImportError) as exc:
+            problem = exc
+            continue
+        name = normalize_release_text(path.stem.removesuffix(".kepub"))
+        match = 0 if name == expected else 1 if f" {expected} " in f" {name} " else 2
+        ranked[path] = (match, formats.index(suffix))
+    if not ranked:
+        if problem is not None:
+            raise problem
+        raise RejectedImportError("No matching ebook format in download")
+    best = min(ranked.values())
+    choices = [path for path, rank in ranked.items() if rank == best]
+    if len(choices) != 1:
+        raise AmbiguousDownloadError("Multiple matching books in download. Select a single edition")
+    return choices[0]
 
 
 class LegacyQueueAdapter(DownloadAdapter):
@@ -81,11 +105,15 @@ class LegacyQueueAdapter(DownloadAdapter):
         self._database_path = database_path
         self._queue_release = queue_release
 
+    @staticmethod
+    def task_id_for(candidate: Mapping[str, Any]) -> str:
+        return decode_source_reference(
+            candidate.get("payload_reference"), expected_source=str(candidate["source"])
+        ).strip()
+
     def add(self, candidate: Mapping[str, Any], *, idempotency_key: str) -> str:
         source = str(candidate["source"])
-        source_id = decode_source_reference(
-            candidate.get("payload_reference"), expected_source=source
-        )
+        source_id = self.task_id_for(candidate)
         context = self._load_context(int(candidate["request_process_id"]))
         if str(context["content_type"]).casefold() != "ebook":
             raise ValueError("Audiobooks are no longer supported")
@@ -119,9 +147,10 @@ class LegacyQueueAdapter(DownloadAdapter):
                 """
                 SELECT a.book_id, a.content_type, r.request_id, r.user_id, u.username
                 FROM request_processes a
-                LEFT JOIN request_process_recipients r ON r.request_process_id = a.id
-                LEFT JOIN users u ON u.id = r.user_id
-                WHERE a.id = ?
+                JOIN request_process_recipients r ON r.request_process_id = a.id
+                JOIN requests q ON q.id=r.request_id AND q.status='approved'
+                JOIN users u ON u.id = r.user_id
+                WHERE a.id = ? AND a.status='downloading'
                 ORDER BY r.created_at, r.request_id
                 LIMIT 1
                 """,
@@ -165,6 +194,10 @@ class RequestRuntime:
             worker_id=worker_id or f"request_process-{uuid.uuid4().hex}",
             search_request=self.search_request,
             start_attempt=self.start_attempt,
+            job_handlers={
+                BOOK_AVAILABLE_JOB: self._enqueue_book_available,
+                ADD_TO_KOBO_JOB: self._apply_kobo_intent,
+            },
         )
         self._poll_interval = poll_interval
         self._kobo_fulfilment = kobo_fulfilment
@@ -214,11 +247,12 @@ class RequestRuntime:
             raise ValueError("Audiobooks are no longer supported")
         metadata = BookMetadata(
             provider="catalog",
-            provider_id=str(book["id"]),
+            provider_id=str(book["book_id"]),
             title=str(book["title"]),
             authors=[str(book["author"])] if book["author"] else [],
             publish_year=book["publish_year"],
             language=book["language"],
+            isbn_13=profile.isbn,
         )
         plan = build_release_search_plan(
             metadata, languages=[book["language"]] if book["language"] else None
@@ -231,11 +265,13 @@ class RequestRuntime:
             ):
                 continue
             sources[name] = self._source_callable(
-                name, metadata, plan, str(request_process["content_type"])
+                name,
+                metadata,
+                plan,
+                str(request_process["content_type"]),
+                request_process_id,
+                profile,
             )
-        if not sources:
-            self._mark_needs_attention(request_process_id, "no_enabled_sources")
-            return {"accepted_count": 0}
         return self._search.run_search(
             request_process_id, profile=profile, sources=sources, search_run_id=search_run_id
         )
@@ -245,6 +281,7 @@ class RequestRuntime:
             request_process_id,
             adapter_name="legacy_queue",
             adapter=self._adapter,
+            queue_task_id_for=self._adapter.task_id_for,
         )
 
     def retry_selected_candidate(self, candidate_id: int) -> dict[str, int]:
@@ -281,14 +318,25 @@ class RequestRuntime:
         request_attempt_id = int(attempt["id"])
         if status == "complete":
             try:
-                file_id = self._import_task_file(
-                    task, request_process_id=int(attempt["request_process_id"])
-                )
-                self._attempts.complete_import(request_attempt_id, file_id=file_id)
-                self._enqueue_book_available(int(attempt["request_process_id"]))
-                self._apply_kobo_intent(int(attempt["request_process_id"]), file_id)
-            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                self._import_task_file(task, attempt)
+            except RequestWorkflowError as exc:
+                # Another writer may have cancelled the process during publication.
+                if exc.code != "inactive_request":
+                    self._record_terminal_failure(
+                        request_attempt_id, FailureCode.CONFIGURATION, str(exc)
+                    )
+            except KepubConversionError as exc:
                 self._record_terminal_failure(request_attempt_id, FailureCode.CORRUPT, str(exc))
+            except RejectedImportError as exc:
+                self._record_terminal_failure(
+                    request_attempt_id, FailureCode.WRONG_CONTENT, str(exc)
+                )
+            except AmbiguousDownloadError as exc:
+                self._record_terminal_failure(
+                    request_attempt_id, FailureCode.AMBIGUOUS_CONTENT, str(exc)
+                )
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                self._record_terminal_failure(request_attempt_id, FailureCode.STORAGE, str(exc))
             return
         message = str(
             getattr(task, "last_error_message", None) or getattr(task, "status_message", None) or ""
@@ -300,6 +348,8 @@ class RequestRuntime:
         self, request_attempt_id: int, code: FailureCode, message: str
     ) -> None:
         disposition = self._attempts.record_failure(request_attempt_id, code, error_message=message)
+        if disposition is None:
+            return
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT request_process_id, retry_count FROM request_attempts WHERE id = ?",
@@ -308,31 +358,38 @@ class RequestRuntime:
         if row is None:
             return
         request_process_id = int(row["request_process_id"])
-        self._enqueue_request_process_error(
-            request_process_id, request_attempt_id=request_attempt_id, code=code
-        )
         if disposition is FailureDisposition.RETRY_CANDIDATE:
             retry_count = int(row["retry_count"])
             delay = DEFAULT_RETRY_DELAYS[min(retry_count - 1, len(DEFAULT_RETRY_DELAYS) - 1)]
             self._scheduler.enqueue_attempt(
                 request_process_id,
+                after_attempt_id=request_attempt_id,
                 retry=True,
                 retry_number=retry_count,
                 run_at=datetime.now(UTC) + delay,
             )
         elif disposition is FailureDisposition.BLOCK_CANDIDATE:
-            self._scheduler.enqueue_attempt(request_process_id)
+            self._scheduler.enqueue_attempt(request_process_id, after_attempt_id=request_attempt_id)
+        self._enqueue_request_process_error(
+            request_process_id, request_attempt_id=request_attempt_id, code=code
+        )
 
-    def _enqueue_book_available(self, request_process_id: int) -> None:
-        """Notify every fulfilled recipient after the file transaction commits."""
+    def _delivery(self, payload: dict[str, Any]) -> sqlite3.Row | None:
+        """A queued follow-up can outlive either shelf membership or entitlement."""
         with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT r.user_id, a.book_id, b.title FROM request_process_recipients r
-                    JOIN request_processes a ON a.id = r.request_process_id JOIN books b ON b.id = a.book_id
-                    WHERE r.request_process_id = ?""",
-                (request_process_id,),
-            ).fetchall()
-        for row in rows:
+            return conn.execute(
+                """SELECT q.user_id,q.request_process_id,q.book_id,q.fulfilled_file_id,b.title
+                   FROM requests q JOIN books b ON b.id=q.book_id
+                   JOIN user_library l ON l.user_id=q.user_id AND l.book_id=q.book_id
+                   JOIN user_file_entitlements e ON e.user_id=q.user_id AND e.file_id=q.fulfilled_file_id
+                   JOIN book_files f ON f.id=e.file_id AND f.import_status='imported'
+                   WHERE q.id=? AND q.status='fulfilled' AND q.fulfilled_file_id=?""",
+                (payload["request_id"], payload["file_id"]),
+            ).fetchone()
+
+    def _enqueue_book_available(self, payload: dict[str, Any]) -> None:
+        row = self._delivery(payload)
+        if row is not None:
             enqueue_web_push(
                 self._database_path,
                 user_id=int(row["user_id"]),
@@ -342,7 +399,8 @@ class RequestRuntime:
                     "book_id": int(row["book_id"]),
                     "url": f"/catalog/{int(row['book_id'])}",
                 },
-                event_key=f"request_process-complete:{request_process_id}",
+                event_key=f"request_process-complete:{row['request_process_id']}",
+                retry_errors=True,
             )
 
     def _enqueue_request_process_error(
@@ -370,11 +428,35 @@ class RequestRuntime:
             )
 
     def _source_callable(
-        self, source_name: str, book: BookMetadata, plan: Any, content_type: str
+        self,
+        source_name: str,
+        book: BookMetadata,
+        plan: ReleaseSearchPlan,
+        content_type: str,
+        request_process_id: int,
+        profile: ReleaseProfile,
     ) -> Callable[[], list[ReleaseCandidate]]:
         def search() -> list[ReleaseCandidate]:
-            releases = get_source(source_name).search(book, plan, content_type=content_type)
-            return [self._candidate_from_release(release) for release in releases]
+            source = get_source(source_name)
+            releases = source.search(book, plan, content_type=content_type)
+            candidates = [self._candidate_from_release(release) for release in releases]
+            # Direct Download already falls back on zero ISBN hits. Also expand
+            # if the only edition found is blocked or outside this profile.
+            if (
+                source_name == "direct_download"
+                and getattr(source, "last_search_type", None) == "isbn"
+            ):
+                with self._connect() as conn:
+                    blocked = blocked_fingerprints(conn, request_process_id)
+                if not any(
+                    evaluate_candidate(candidate, profile, blocked_fingerprints=blocked).accepted
+                    for candidate in candidates
+                ):
+                    alternatives = source.search(
+                        book, plan, expand_search=True, content_type=content_type
+                    )
+                    candidates.extend(self._candidate_from_release(item) for item in alternatives)
+            return candidates
 
         return search
 
@@ -394,6 +476,7 @@ class RequestRuntime:
             publish_year=release.extra.get("year") if isinstance(release.extra, dict) else None,
             metadata={
                 "payload_reference": encode_source_reference(release.source, release.source_id),
+                **safe_detection_metadata(release.source, release.extra),
             },
         )
 
@@ -403,13 +486,25 @@ class RequestRuntime:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT a.*, b.id, b.title, b.author, b.language, b.publish_year
+                SELECT a.*, b.title, b.author, b.language, b.publish_year, b.isbn_13
                 FROM request_processes a JOIN books b ON b.id = a.book_id WHERE a.id = ?
                 """,
                 (request_process_id,),
             ).fetchone()
-        if row is None:
-            raise ValueError("Request not found")
+            if row is None:
+                raise ValueError("Request not found")
+            isbn = normalize_isbn(row["isbn_13"])
+            if isbn is None:
+                # Older catalog imports may only carry an attached identifier.
+                for identifier in conn.execute(
+                    """SELECT identifier FROM book_identifiers WHERE book_id=?
+                       AND identifier_type IN ('isbn13', 'isbn10')
+                       ORDER BY confidence DESC, identifier_type DESC, id""",
+                    (row["book_id"],),
+                ):
+                    isbn = normalize_isbn(identifier["identifier"])
+                    if isbn is not None:
+                        break
         snapshot = json.loads(str(row["profile_snapshot_json"]))
         if not isinstance(snapshot, dict):
             snapshot = {}
@@ -422,90 +517,72 @@ class RequestRuntime:
                 author=row["author"],
                 language=row["language"],
                 publish_year=row["publish_year"],
+                isbn=isbn.isbn13 if isbn else None,
             ),
         )
 
     def _find_attempt(self, task: Any) -> sqlite3.Row | None:
         task_id = getattr(task, "task_id", None)
+        request_id = getattr(task, "request_id", None)
         source = getattr(task, "source", None)
         if not isinstance(task_id, str) or not isinstance(source, str):
             return None
         with self._connect() as conn:
             return conn.execute(
-                """SELECT * FROM request_attempts
-                WHERE client_type = 'legacy_queue' AND external_job_id = ?
-                  AND status IN ('submitted', 'downloading', 'importing')""",
-                (f"{source}:{task_id}",),
+                """SELECT a.*,p.book_id,p.content_type,p.profile_snapshot_json,b.title,
+                          rc.file_format,rc.selected_at
+                   FROM request_attempts a
+                   JOIN request_processes p ON p.id=a.request_process_id AND p.active_request_attempt_id=a.id
+                   JOIN books b ON b.id=p.book_id
+                   JOIN release_candidates rc ON rc.id=a.candidate_id
+                   WHERE a.client_type='legacy_queue' AND a.external_job_id=?
+                     AND a.status IN ('submitted','downloading','importing')
+                     AND (? IS NULL OR EXISTS (SELECT 1 FROM requests q
+                          WHERE q.id=? AND q.request_process_id=p.id))
+                     AND p.status NOT IN ('cancelled','completed','failed')""",
+                (f"{source}:{task_id}", request_id, request_id),
             ).fetchone()
 
-    def _import_task_file(self, task: Any, *, request_process_id: int) -> int:
+    def _import_task_file(self, task: Any, attempt: sqlite3.Row) -> None:
         paths = list(getattr(task, "library_paths", []) or [])
         if not paths and getattr(task, "download_path", None):
             paths = [task.download_path]
         if not paths:
-            raise ValueError("completed download did not provide an imported file path")
-        with self._connect() as conn:
-            row = conn.execute(
-                """SELECT book_id, content_type,
-                          EXISTS (SELECT 1 FROM incorrect_file_reports WHERE request_process_id=?) AS replacement
-                   FROM request_processes WHERE id = ?""",
-                (request_process_id, request_process_id),
-            ).fetchone()
-            if row is not None:
-                deleting = conn.execute(
-                    """SELECT 1 FROM catalog_deletion_operations
-                       WHERE book_id = ? AND state IN ('deleting', 'cleanup_pending')""",
-                    (row["book_id"],),
-                ).fetchone()
-                if deleting is not None:
-                    raise ValueError("Book is being deleted")
+            raise RejectedImportError("Completed download provided no file")
+        profile = json.loads(attempt["profile_snapshot_json"])
+        formats = tuple(
+            str(fmt).lower()
+            for fmt in (profile.get("allowed_formats") or profile.get("formats") or ["epub"])
+        )
+        chosen = str(attempt["file_format"] or "").lower()
+        if chosen in formats or (attempt["selected_at"] and chosen):
+            formats = (chosen, *(fmt for fmt in formats if fmt != chosen))
+        limit = profile.get("max_size_bytes")
+        path = select_downloaded_file(
+            paths,
+            root=self._files.storage_root,
+            title=attempt["title"],
+            formats=formats,
+            max_size_bytes=limit,
+        )
+        self._catalog.publish_and_register_imported_file(
+            book_id=attempt["book_id"],
+            file_store=self._files,
+            source_path=path,
+            source_roots=(self._files.storage_root,),
+            release_source=str(getattr(task, "source", "")),
+            content_type=attempt["content_type"],
+            request_attempt_id=attempt["id"],
+            max_size_bytes=limit,
+        )
+
+    def _apply_kobo_intent(self, payload: dict[str, Any]) -> None:
+        row = self._delivery(payload)
         if row is None:
-            raise ValueError("Request not found")
-        book_id = int(row["book_id"])
-        try:
-            source_path = Path(paths[0])
-            if row["replacement"] and source_path.suffix.lower() == ".epub":
-                source_path = resolve_library_file(
-                    source_path, allowed_roots=(self._files.storage_root,)
-                )
-                validate_epub_container(source_path, "Replacement EPUB")
-            record = self._catalog.publish_and_register_imported_file(
-                book_id=book_id,
-                file_store=self._files,
-                source_path=source_path,
-                source_roots=(self._files.storage_root,),
-                release_source=str(getattr(task, "source", "")),
-                content_type=str(row["content_type"]),
-            )
-        except CatalogStorageLeaseError as exc:
-            raise ValueError("Catalog storage is busy") from exc
-        return int(record["id"])
-
-    def _apply_kobo_intent(self, request_process_id: int, file_id: int) -> None:
-        callback = self._kobo_fulfilment
-        if callback is None:
             return
-        with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT r.user_id, a.book_id, r.add_to_kobo_when_available
-                FROM request_process_recipients r JOIN request_processes a ON a.id = r.request_process_id
-                WHERE r.request_process_id = ?""",
-                (request_process_id,),
-            ).fetchall()
-        for row in rows:
-            if row["add_to_kobo_when_available"]:
-                try:
-                    callback(int(row["user_id"]), int(row["book_id"]), file_id)
-                except OSError, RuntimeError, ValueError, sqlite3.Error:
-                    # A Kobo preference must never roll back a completed request_process.
-                    continue
-
-    def _mark_needs_attention(self, request_process_id: int, code: str) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE request_processes SET status = 'needs_attention', error_code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (code, request_process_id),
-            )
+        if self._kobo_fulfilment is None:
+            raise RuntimeError("Kobo fulfilment unavailable")
+        self._kobo_fulfilment(row["user_id"], row["book_id"], row["fulfilled_file_id"])
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():

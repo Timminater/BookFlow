@@ -1497,6 +1497,10 @@ def register_v1_api(
                        requests.request_process_id, requests.content_type, requests.status,
                        requests.add_to_kobo_when_available,
                        requests.profile_id, requests.profile_name,
+                       CASE WHEN requests.status='approved' AND request_processes.status IN
+                            ('needs_attention','waiting_for_release') AND request_processes.error_code IN
+                            ('sources_unavailable','no_enabled_sources','partial_source_failure')
+                            THEN request_processes.error_code END AS search_error,
                        COALESCE(
                            request_processes.status,
                            CASE WHEN requests.status = 'fulfilled' THEN 'available' END
@@ -1918,6 +1922,7 @@ def register_v1_api(
     def cancel_request(request_id: int) -> tuple[Response, int] | Response:
         actor: V1Actor = g.v1_actor
         with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM requests WHERE id = ? AND user_id = ?", (request_id, actor.user_id)
             ).fetchone()
@@ -1933,24 +1938,7 @@ def register_v1_api(
             )
             request_process_id = row["request_process_id"]
             if request_process_id is not None:
-                conn.execute(
-                    "DELETE FROM request_process_recipients WHERE request_id = ?",
-                    (request_id,),
-                )
-                recipient_count = conn.execute(
-                    "SELECT COUNT(*) FROM request_process_recipients WHERE request_process_id = ?",
-                    (request_process_id,),
-                ).fetchone()[0]
-                if recipient_count == 0:
-                    conn.execute(
-                        """
-                        UPDATE request_processes
-                        SET status = 'cancelled', monitoring_enabled = 0,
-                            active_request_attempt_id = NULL, updated_at = CURRENT_TIMESTAMP
-                        WHERE id = ? AND status NOT IN ('completed', 'cancelled', 'failed')
-                        """,
-                        (request_process_id,),
-                    )
+                request_service.remove_recipient(conn, request_id, request_process_id)
             cancelled = conn.execute(
                 "SELECT * FROM requests WHERE id = ?", (request_id,)
             ).fetchone()
@@ -2113,7 +2101,12 @@ def register_v1_api(
     def admin_request_processes() -> Response | tuple[Response, int]:
         try:
             return jsonify(
-                paged("SELECT * FROM request_processes ORDER BY updated_at DESC, id DESC")
+                paged("""SELECT p.*, (
+                         SELECT errors_json FROM request_search_runs r
+                         WHERE r.request_process_id=p.id AND r.status IN ('failed','partial','completed')
+                         ORDER BY r.id DESC LIMIT 1
+                         ) AS search_errors_json
+                         FROM request_processes p ORDER BY p.updated_at DESC, p.id DESC""")
             )
         except ValueError as exc:
             return error("invalid_pagination", str(exc), 400)
@@ -2351,18 +2344,20 @@ def register_v1_api(
     def search_now(request_process_id: int) -> tuple[Response, int] | Response:
         with connect() as conn:
             updated = conn.execute(
-                """UPDATE request_processes SET status = 'queued', next_search_at = CURRENT_TIMESTAMP,
+                """UPDATE request_processes SET status = 'queued', next_search_at = NULL,
                    updated_at = CURRENT_TIMESTAMP WHERE id = ?
-                   AND status NOT IN ('completed', 'cancelled', 'failed')""",
+                   AND status IN ('queued','waiting_for_release','needs_attention')
+                   AND active_request_attempt_id IS NULL""",
                 (request_process_id,),
             ).rowcount
-        if updated != 1:
-            return error("request_process_conflict", "Request is not searchable", 409)
-        job_service.enqueue(
-            job_key=f"search-request:{request_process_id}:{uuid.uuid4().hex}",
-            job_type="search_request",
-            payload={"request_process_id": request_process_id},
-        )
+            if updated != 1:
+                return error("request_process_conflict", "Request is not searchable", 409)
+            job_service.enqueue(
+                job_key=f"search-request:{request_process_id}:{uuid.uuid4().hex}",
+                job_type="search_request",
+                payload={"request_process_id": request_process_id},
+                transaction=conn,
+            )
         return jsonify({"request_process_id": request_process_id, "scheduled": True}), 202
 
     @blueprint.post("/admin/request-processes/<int:request_process_id>/interactive-search")
@@ -2370,18 +2365,9 @@ def register_v1_api(
     def interactive_search(request_process_id: int) -> tuple[Response, int] | Response:
         """A fresh persisted run; results include rejected candidates for review."""
         try:
-            run = search_service.create_queued_run(request_process_id)
+            run = search_service.create_queued_run(request_process_id, jobs=job_service)
         except SearchServiceError as exc:
             return error("request_process_conflict", str(exc), 409)
-        job_service.enqueue(
-            job_key=f"search-request:{request_process_id}:interactive:{uuid.uuid4().hex}",
-            job_type="search_request",
-            payload={
-                "request_process_id": request_process_id,
-                "search_run_id": run["id"],
-                "interactive": True,
-            },
-        )
         return jsonify(
             {
                 "request_process_id": request_process_id,
@@ -2413,6 +2399,7 @@ def register_v1_api(
     def cancel_request_process(request_process_id: int) -> tuple[Response, int] | Response:
         cancelled_requests: list[dict[str, Any]] = []
         with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
                 SELECT * FROM requests
@@ -2430,6 +2417,7 @@ def register_v1_api(
                 (request_process_id,),
             ).rowcount
             if updated == 1:
+                request_service.cancel_attempts(conn, request_process_id)
                 conn.execute(
                     """
                     UPDATE requests

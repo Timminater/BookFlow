@@ -1,5 +1,6 @@
 """Prowlarr release source - searches indexers for book releases (torrents/usenet)."""
 
+import hashlib
 import re
 import time
 from threading import Lock
@@ -15,6 +16,7 @@ from bookflow.core.config import config
 from bookflow.core.logger import setup_logger
 from bookflow.core.request_helpers import normalize_optional_text
 from bookflow.core.search_plan import ReleaseSearchVariant
+from bookflow.core.search_service import safe_detection_metadata
 from bookflow.core.utils import normalize_http_url
 from bookflow.release_sources import (
     ColumnAlign,
@@ -28,10 +30,12 @@ from bookflow.release_sources import (
     ReleaseProtocol,
     ReleaseSource,
     SortOption,
+    SourceUnavailableError,
     register_source,
 )
 from bookflow.release_sources.prowlarr.api import IndexerSeedSettings, ProwlarrClient
 from bookflow.release_sources.prowlarr.cache import cache_release
+from bookflow.release_sources.prowlarr.metadata import ALL_BOOK_FORMATS, detect_book_metadata
 from bookflow.release_sources.prowlarr.utils import (
     coerce_float_like,
     coerce_int_like,
@@ -88,73 +92,6 @@ def _parse_size(size_bytes: int | None) -> str | None:
     return f"{size:.1f} {units[unit_index]}"
 
 
-# Common ebook formats in priority order
-EBOOK_FORMATS = [
-    "epub",
-    "mobi",
-    "azw3",
-    "azw",
-    "pdf",
-    "cbz",
-    "cbr",
-    "fb2",
-    "djvu",
-    "lit",
-    "pdb",
-    "txt",
-]
-
-# Common audiobook formats
-AUDIOBOOK_FORMATS = ["m4b", "mp3", "m4a", "flac", "ogg", "wma", "aac", "wav", "opus"]
-
-# Combined list for format detection (audiobook formats first for priority)
-ALL_BOOK_FORMATS = AUDIOBOOK_FORMATS + EBOOK_FORMATS
-
-# Map 3-char MAM language codes to 2-char ISO codes used by frontend color maps
-MAM_LANGUAGE_MAP = {
-    "eng": "en",
-    "ita": "it",
-    "spa": "es",
-    "fra": "fr",
-    "fre": "fr",
-    "ger": "de",
-    "deu": "de",
-    "por": "pt",
-    "rus": "ru",
-    "jpn": "ja",
-    "jap": "ja",
-    "chi": "zh",
-    "zho": "zh",
-    "dut": "nl",
-    "nld": "nl",
-    "swe": "sv",
-    "nor": "no",
-    "dan": "da",
-    "fin": "fi",
-    "pol": "pl",
-    "cze": "cs",
-    "ces": "cs",
-    "hun": "hu",
-    "kor": "ko",
-    "ara": "ar",
-    "heb": "he",
-    "tur": "tr",
-    "gre": "el",
-    "ell": "el",
-    "hin": "hi",
-    "tha": "th",
-    "vie": "vi",
-    "ind": "id",
-    "ukr": "uk",
-    "rom": "ro",
-    "ron": "ro",
-    "bul": "bg",
-    "cat": "ca",
-    "hrv": "hr",
-    "slv": "sl",
-    "srp": "sr",
-}
-
 # Backend safeguard: cap total Prowlarr search time per request.
 PROWLARR_SEARCH_TIMEOUT_SECONDS = 120.0
 
@@ -177,66 +114,6 @@ def _extract_format(title: str) -> str | None:
                 return fmt
 
     return None
-
-
-def _extract_mam_language(raw_title: str) -> str | None:
-    """Extract the language code from MyAnonamouse titles.
-
-    Prowlarr's MAM parser appends a structured bracket segment like:
-      [ENG / EPUB MOBI PDF]
-
-    The language code appears before the "/" - we extract it and map to
-    the 2-char ISO code used by the frontend color maps.
-    """
-    if not raw_title:
-        return None
-
-    for bracket in re.findall(r"\[([^\]]+)\]", raw_title):
-        if "/" not in bracket:
-            continue
-
-        before_slash, _ = bracket.split("/", 1)
-        # Extract the language token (should be a 3-char code like ENG, ITA, etc.)
-        tokens = re.findall(r"[A-Za-z]+", before_slash.strip())
-
-        for token in tokens:
-            lang_code = token.lower()
-            if lang_code in MAM_LANGUAGE_MAP:
-                return MAM_LANGUAGE_MAP[lang_code]
-
-    return None
-
-
-def _extract_mam_formats(raw_title: str) -> list[str]:
-    """Extract a list of formats from MyAnonamouse titles.
-
-    Prowlarr's MAM parser appends a structured bracket segment like:
-      [ENG / EPUB MOBI PDF]
-
-    We only trust this structured segment (and do not attempt generic title
-    heuristics for other indexers).
-    """
-    if not raw_title:
-        return []
-
-    format_set = set(ALL_BOOK_FORMATS)
-    for bracket in re.findall(r"\[([^\]]+)\]", raw_title):
-        if "/" not in bracket:
-            continue
-
-        _, after_slash = bracket.split("/", 1)
-        tokens = re.findall(r"[A-Za-z0-9]+", after_slash)
-
-        formats: list[str] = []
-        for token in tokens:
-            fmt = token.lower()
-            if fmt in format_set and fmt not in formats:
-                formats.append(fmt)
-
-        if formats:
-            return formats
-
-    return []
 
 
 def _formats_display(formats: list[str]) -> str | None:
@@ -328,6 +205,27 @@ def _indexer_supports_search_categories(indexer: dict, categories: list[int] | N
     return False
 
 
+def _result_source_id(result: dict) -> str:
+    """Keep normal GUIDs compatible and use bounded, restart-stable cache keys otherwise."""
+    guid = normalize_optional_text(result.get("guid"))
+    if guid:
+        # A base64-encoded identifier must fit 'source:prowlarr:' plus 240 characters.
+        if len(guid.encode()) <= 180:
+            return guid
+        identity = guid
+    else:
+        indexer = result.get("indexerId") or result.get("indexer")
+        identifier = (
+            result.get("infoHash")
+            or result.get("infoUrl")
+            or result.get("magnetUrl")
+            or result.get("downloadUrl")
+            or (result.get("title"), result.get("size"))
+        )
+        identity = f"{indexer}:{identifier}"
+    return "prowlarr-" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _prowlarr_result_to_release(
     result: dict,
     search_content_type: str = "ebook",
@@ -373,22 +271,15 @@ def _prowlarr_result_to_release(
         else None
     )
 
-    format_detected: str | None = None
-    formats: list[str] = []
-    formats_display: str | None = None
-    language_detected: str | None = None
+    language_detected, lang_source, format_detected, fmt_source, formats = detect_book_metadata(
+        result, mam=enable_format_detection
+    )
     if enable_format_detection:
         book_title = str(result.get("bookTitle") or "").strip()
         if book_title:
             title = book_title
 
-        formats = _extract_mam_formats(str(raw_title or ""))
-        format_detected = formats[0] if formats else None
-        formats_display = _formats_display(formats)
-        language_detected = _extract_mam_language(str(raw_title or ""))
-
-    # Build the source_id from GUID or generate from indexer + title
-    source_id = result.get("guid") or f"{indexer}:{hash(raw_title)}"
+    source_id = _result_source_id(result)
 
     # Cache the raw Prowlarr result so handler can look it up by source_id
     cache_release(source_id, result)
@@ -444,7 +335,10 @@ def _prowlarr_result_to_release(
             "configured_seed_time_minutes": result.get("configuredSeedTimeMinutes"),
             "info_hash": result.get("infoHash"),
             "formats": formats or None,
-            "formats_display": formats_display,
+            "formats_display": _formats_display(formats),
+            **safe_detection_metadata(
+                "prowlarr", {"language_source": lang_source, "format_source": fmt_source}
+            ),
             # Raw torznab attributes for rich tooltips (enriched indexers)
             "torznab_attrs": result.get("torznabAttrs"),
         },
@@ -687,7 +581,7 @@ class ProwlarrSource(ReleaseSource):
             return None
 
         try:
-            enabled_indexers = client.get_enabled_indexers_detailed()
+            enabled_indexers = client.get_enabled_indexers_detailed(raise_on_error=True)
             name_to_id = {
                 idx.get("name"): idx.get("id")
                 for idx in enabled_indexers
@@ -700,9 +594,8 @@ class ProwlarrSource(ReleaseSource):
                 parsed_id = _coerce_indexer_id(idx_id)
                 if parsed_id is not None:
                     ids.append(parsed_id)
-        except _PROWLARR_SOURCE_ERRORS as e:
-            logger.warning("Failed to resolve indexer names to IDs: %s", e)
-            return None
+        except _PROWLARR_SOURCE_ERRORS as exc:
+            raise SourceUnavailableError("Prowlarr indexer lookup failed") from exc
         else:
             return ids or None
 
@@ -717,10 +610,9 @@ class ProwlarrSource(ReleaseSource):
             return selected_indexer_ids
 
         try:
-            enabled_indexers = client.get_enabled_indexers_detailed()
-        except _PROWLARR_SOURCE_ERRORS as e:
-            logger.warning("Failed to load enabled Prowlarr indexers: %s", e)
-            return []
+            enabled_indexers = client.get_enabled_indexers_detailed(raise_on_error=True)
+        except _PROWLARR_SOURCE_ERRORS as exc:
+            raise SourceUnavailableError("Prowlarr indexer lookup failed") from exc
 
         indexer_ids: list[int] = []
         for indexer in enabled_indexers:
@@ -766,6 +658,9 @@ class ProwlarrSource(ReleaseSource):
         # Get indexer IDs: prefer plan.indexers (from filter), else use settings
         if plan.indexers:
             indexer_ids = self._resolve_indexer_ids_from_names(client, plan.indexers)
+            if not indexer_ids:
+                # Never widen a named indexer filter to all enabled indexers.
+                return []
             logger.debug(
                 "Using filter-specified indexers: %s -> IDs %s",
                 plan.indexers,
@@ -829,6 +724,8 @@ class ProwlarrSource(ReleaseSource):
                         f"Prowlarr search timed out after {int(PROWLARR_SEARCH_TIMEOUT_SECONDS)}s"
                     )
 
+            failures: list[SourceUnavailableError | TimeoutError] = []
+
             def search_indexers(
                 query: str, cats: list[int] | None, *, enriched_query: str | None = None
             ) -> list[dict]:
@@ -845,12 +742,19 @@ class ProwlarrSource(ReleaseSource):
                         if indexer_id in enriched_indexer_ids_set and enriched_query
                         else query
                     )
-                    raw = client.torznab_search(
-                        indexer_id=indexer_id,
-                        query=indexer_query,
-                        categories=cats,
-                        search_type="book",
-                    )
+                    try:
+                        raw = client.torznab_search(
+                            indexer_id=indexer_id,
+                            query=indexer_query,
+                            categories=cats,
+                            search_type="book",
+                        )
+                    except (SourceUnavailableError, TimeoutError) as exc:
+                        failures.append(exc)
+                        logger.warning(
+                            "Prowlarr indexer %s failed: %s", indexer_id, type(exc).__name__
+                        )
+                        continue
                     if raw:
                         results.extend(raw)
 
@@ -884,18 +788,16 @@ class ProwlarrSource(ReleaseSource):
                     self.last_search_type = "expanded"
 
                 for r in raw_results:
-                    key = (
-                        r.get("guid")
-                        or r.get("downloadUrl")
-                        or r.get("magnetUrl")
-                        or r.get("infoUrl")
-                        or f"{r.get('indexerId')}:{r.get('title')}"
-                    )
+                    key = _result_source_id(r)
                     if key in seen_keys:
                         continue
                     seen_keys.add(key)
                     all_results.append(r)
 
+            # Keep usable releases from other indexers. Without any results a
+            # failed indexer must not masquerade as an empty successful search.
+            if failures and not all_results:
+                raise failures[0]
             results: list[Release] = []
             enriched_source_ids: set[str] = set()
 
@@ -942,9 +844,8 @@ class ProwlarrSource(ReleaseSource):
         except TimeoutError as e:
             logger.warning("Prowlarr search timed out: %s", e)
             raise
-        except Exception:
-            logger.exception("Prowlarr search failed")
-            return []
+        except _PROWLARR_SOURCE_ERRORS as exc:
+            raise SourceUnavailableError("Prowlarr search failed") from exc
         else:
             return results
 

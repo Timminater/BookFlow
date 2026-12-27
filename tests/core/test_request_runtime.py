@@ -81,6 +81,13 @@ def _search(
     )
 
 
+def _epub(path: Path) -> Path:
+    write_epub(path, f"<p>{path.stem}</p>")
+    with ZipFile(path, "a") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+    return path
+
+
 def test_reporting_wrong_file_replaces_it_for_every_reader(tmp_path: Path) -> None:
     db_path = tmp_path / "users.db"
     original_process, users = _seed(db_path)
@@ -107,7 +114,7 @@ def test_reporting_wrong_file_replaces_it_for_every_reader(tmp_path: Path) -> No
     _search(runtime, original_process, [candidate("incorrect", "https://example.test/original")])
     assert runtime.start_attempt(original_process) is not None
     incorrect_path = library / "incorrect.epub"
-    incorrect_path.write_bytes(b"invalid EPUB")
+    _epub(incorrect_path)
     complete("incorrect", incorrect_path)
 
     with sqlite3.connect(db_path) as conn:
@@ -176,6 +183,7 @@ def test_reporting_wrong_file_replaces_it_for_every_reader(tmp_path: Path) -> No
     with ZipFile(valid_path, "a") as archive:
         archive.writestr("mimetype", "application/epub+zip")
     complete("alternative", valid_path)
+    runtime._scheduler.run_once()
 
     with sqlite3.connect(db_path) as conn:
         new_file_id = conn.execute(
@@ -223,7 +231,7 @@ def test_terminal_completion_imports_once_and_fulfils_all_recipients(tmp_path: P
         == "dune-release"
     )
     artifact = tmp_path / "library" / "Dune.epub"
-    artifact.write_bytes(b"an ebook")
+    _epub(artifact)
     runtime.handle_terminal(
         SimpleNamespace(
             task_id="dune-release",
@@ -299,7 +307,7 @@ def test_retried_selected_attempt_reconnects_terminal_import_and_completes_reque
     assert result["request_attempt_id"] == attempt["id"]
     assert retried == [("dune-release", True)]
     artifact = library / "Dune.epub"
-    artifact.write_bytes(b"an ebook")
+    _epub(artifact)
     runtime.handle_terminal(
         SimpleNamespace(
             task_id="dune-release",

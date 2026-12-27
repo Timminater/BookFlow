@@ -146,6 +146,7 @@ def test_current_user_requests_are_scoped_sorted_and_include_book_data(tmp_path:
         "profile_id": None,
         "profile_name": None,
         "delivery_state": "downloading",
+        "search_error": None,
         "created_at": "2026-01-02T09:00:00+00:00",
         "updated_at": "2026-01-02T09:00:00+00:00",
     }

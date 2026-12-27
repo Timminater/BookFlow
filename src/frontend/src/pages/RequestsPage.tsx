@@ -9,6 +9,7 @@ import type { V1AdminRequest, V1RequestProcess, V1UserRequest } from '../types/v
 import { createIdempotencyKey } from '../utils/idempotencyKey';
 import { InteractiveSearchModal } from './InteractiveSearchModal';
 import { canManageRequestProcess, requesterName, requesterSummary } from './requestsPresentation';
+import { SearchIssues } from './SearchIssues';
 
 interface RequestsPageProps {
   isAdmin: boolean;
@@ -22,6 +23,12 @@ const errorMessage = (caught: unknown): string =>
 /** Book-centric request list. Admin actions operate on the shared request process. */
 export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
   const { t } = useLanguage();
+  const statusLabel = (state: string) => {
+    if (state === 'waiting_for_release') return t('requests.waiting');
+    if (state === 'needs_attention') return t('requests.attention');
+    if (state === 'searching') return t('interactiveSearch.status.running');
+    return state;
+  };
   const [searchParams] = useSearchParams();
   const requestIdValue = Number(searchParams.get('requestId'));
   const requestedRequestId =
@@ -105,8 +112,6 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
   const groups = new Map<number, Array<V1AdminRequest | V1UserRequest>>();
   for (const request of visible)
     groups.set(request.book_id, [...(groups.get(request.book_id) ?? []), request]);
-  const requestProcessFor = (bookId: number) =>
-    requestProcesses.find((item) => item.book_id === bookId);
 
   return (
     <section className="pb-16">
@@ -153,7 +158,8 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
       ) : (
         [...groups.entries()].map(([bookId, group]) => {
           const first = group[0];
-          const requestProcess = requestProcessFor(bookId);
+          const processId = group.find((item) => item.request_process_id)?.request_process_id;
+          const requestProcess = requestProcesses.find((item) => item.id === processId);
           const title = 'book_title' in first ? first.book_title : first.title;
           const requesterNames = isAdmin
             ? group.map((request) => ('requester_name' in request ? request.requester_name : null))
@@ -199,9 +205,23 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                   </p>
                 </div>
                 <span className="rounded-full bg-(--bg-soft) px-3 py-1 text-xs font-medium">
-                  {requestProcess?.status ?? first.status}
+                  {statusLabel(requestProcess?.status ?? first.status)}
                 </span>
               </div>
+              {!history && (
+                <SearchIssues
+                  code={
+                    requestProcess?.error_code ??
+                    ('search_error' in first ? first.search_error : null)
+                  }
+                  errors={
+                    requestProcess &&
+                    ['waiting_for_release', 'needs_attention'].includes(requestProcess.status)
+                      ? requestProcess.search_errors_json
+                      : null
+                  }
+                />
+              )}
               <div className="mt-4 flex flex-wrap gap-2">
                 {!isAdmin &&
                   (first.status === 'pending_approval' || first.status === 'approved') && (
@@ -211,7 +231,7 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                       onClick={() =>
                         void action(
                           () => v1Api.cancelRequest(first.id, createIdempotencyKey()),
-                          'Request cancelled',
+                          t('bookDetail.requestCancelled'),
                         )
                       }
                     >
@@ -260,19 +280,25 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                     <>
                       <button
                         type="button"
-                        className="rounded border border-(--border-muted) px-3 py-1.5 text-xs"
+                        disabled={
+                          !['queued', 'waiting_for_release', 'needs_attention'].includes(
+                            requestProcess.status,
+                          )
+                        }
+                        className="rounded border border-(--border-muted) px-3 py-1.5 text-xs disabled:opacity-50"
                         onClick={() =>
                           void action(
                             () => v1Api.searchNow(requestProcess.id),
-                            'Automatic search scheduled',
+                            t('requests.scheduled'),
                           )
                         }
                       >
-                        Automatic Search
+                        {t('requests.auto')}
                       </button>
                       <button
                         type="button"
-                        className="rounded border border-(--border-muted) px-3 py-1.5 text-xs"
+                        disabled={['downloading', 'importing'].includes(requestProcess.status)}
+                        className="rounded border border-(--border-muted) px-3 py-1.5 text-xs disabled:opacity-50"
                         onClick={() =>
                           setInteractiveSearch({
                             requestProcess,
@@ -282,17 +308,17 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
                           })
                         }
                       >
-                        Interactive Search
+                        {t('interactiveSearch.title')}
                       </button>
                       <button
                         type="button"
                         className="rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-700 dark:text-red-300"
                         onClick={() => {
                           // oxlint-disable-next-line no-alert -- cancelling affects every requester in this process.
-                          if (!window.confirm('Cancel this request for all requesters?')) return;
+                          if (!window.confirm(t('requests.confirmCancel'))) return;
                           void action(
                             () => v1Api.cancelRequestProcess(requestProcess.id),
-                            'Request cancelled',
+                            t('bookDetail.requestCancelled'),
                           );
                         }}
                       >
@@ -333,7 +359,10 @@ export const RequestsPage = ({ isAdmin, onShowToast }: RequestsPageProps) => {
           title={interactiveSearch.title}
           author={interactiveSearch.author}
           profile={interactiveSearch.profile}
-          onClose={() => setInteractiveSearch(null)}
+          onClose={() => {
+            setInteractiveSearch(null);
+            void load();
+          }}
           onShowToast={onShowToast}
           onChanged={load}
         />

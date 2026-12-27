@@ -392,6 +392,7 @@ class DownloadHistoryService:
         status_message: str | None = None,
         file_rows: list[dict[str, Any]] | None = None,
         retry_payload: dict[str, Any] | None = None,
+        expected_request_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Finalize a release: delete the queue-time sentinel and insert one
         ``download_history`` row per transferred file plus one
@@ -405,11 +406,9 @@ class DownloadHistoryService:
         link row (mid-flight unlink returns 404 by finding nothing). The
         triggering user is read off the sentinel's ``user_id``.
 
-        When ``file_rows`` is empty (a failed/cancelled finalize with no
-        transferred file) the sentinel is still removed and no file rows
-        are inserted; the caller's ``final_status`` (e.g. ``error`` /
-        ``cancelled``) is recorded on no rows — matching today's behaviour
-        where a terminal failure leaves no complete row.
+        For a canonical request, keep only the registered file. Failed or
+        cancelled work keeps its terminal sentinel without a download link.
+        A late callback must never finalize a newer request for the same ID.
         """
         normalized_task_id = _normalize_task_id(task_id)
         normalized_final_status = _normalize_final_status(final_status)
@@ -452,9 +451,46 @@ class DownloadHistoryService:
                     )
                     return []
 
+                if (
+                    expected_request_id is not None
+                    and sentinel["request_id"] != expected_request_id
+                ):
+                    return []
                 triggering_user_id = (
                     int(sentinel["user_id"]) if sentinel["user_id"] is not None else None
                 )
+                grant_to_trigger = triggering_user_id is not None
+                if sentinel["request_id"] is not None:
+                    # The canonical workflow has already reconciled this callback.
+                    # Do not publish sidecars as books or grant the trigger user
+                    # rights that a cancellation withdrew during the download.
+                    attempt = conn.execute(
+                        """SELECT a.status,q.status AS request_status,f.storage_path,
+                                  f.file_format,f.size_bytes
+                           FROM request_attempts a
+                           JOIN requests q ON q.request_process_id=a.request_process_id
+                           LEFT JOIN book_files f ON f.id=a.imported_file_id AND f.import_status='imported'
+                           WHERE q.id=? AND a.client_type='legacy_queue' AND a.external_job_id=?""",
+                        (sentinel["request_id"], f"{sentinel['source']}:{normalized_task_id}"),
+                    ).fetchone()
+                    if attempt is not None:
+                        grant_to_trigger = (
+                            grant_to_trigger and attempt["request_status"] == "fulfilled"
+                        )
+                        if attempt["status"] == "completed" and attempt["storage_path"]:
+                            normalized_file_rows = [
+                                {
+                                    "download_path": attempt["storage_path"],
+                                    "format": attempt["file_format"],
+                                    "size": str(attempt["size_bytes"]),
+                                }
+                            ]
+                        else:
+                            normalized_file_rows = []
+                            if attempt["status"] == "cancelled":
+                                normalized_final_status = "cancelled"
+                            elif normalized_final_status == "complete":
+                                normalized_final_status = "error"
                 # Per #13 link-timing (4-mid-1-ii): user_downloads links are
                 # inserted at finalize, one per file row, for the triggering
                 # user only. The sentinel had no link (mid-flight unlink
@@ -539,7 +575,7 @@ class DownloadHistoryService:
                 # One user_downloads link per inserted file row for the
                 # triggering user. INSERT OR IGNORE keeps it idempotent under
                 # any unexpected re-finalize.
-                if triggering_user_id is not None:
+                if grant_to_trigger:
                     conn.executemany(
                         """
                         INSERT OR IGNORE INTO user_downloads (user_id, history_id, added_at)

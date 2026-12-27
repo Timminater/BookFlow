@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -62,11 +63,53 @@ class ReleaseCandidate:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def encode_source_reference(source: str, source_id: str) -> str:
+    """Encode a source-native identifier without storing a download URL.
+
+    The value is opaque to API consumers, URL-safe, and constrained to the
+    character set accepted by ``SearchService``.  It is not a credential or a
+    signed authorization token; the selected source remains authoritative when
+    it resolves the identifier during download.
+    """
+    if not source or not source_id:
+        raise ValueError("source and source_id are required")
+    encoded = base64.urlsafe_b64encode(source_id.encode("utf-8")).rstrip(b"=").decode("ascii")
+    reference = f"source:{source}:{encoded}"
+    if len(reference) > 256:
+        raise ValueError("source_id reference is too long")
+    return reference
+
+
+def decode_source_reference(reference: object, *, expected_source: str) -> str:
+    """Decode and validate one opaque source-id reference."""
+    if not isinstance(reference, str):
+        raise TypeError("candidate has no source reference")
+    prefix = f"source:{expected_source}:"
+    if not reference.startswith(prefix):
+        raise ValueError("candidate source reference does not match its source")
+    encoded = reference.removeprefix(prefix)
+    try:
+        return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("invalid source reference") from exc
+
+
 def source_reference_fingerprint(reference: str | None) -> str | None:
     """Identify a source-native release without exposing the opaque source ID."""
     if reference is None:
         return None
     return f"source-reference:{hashlib.sha256(reference.encode()).hexdigest()}"
+
+
+def file_reference_fingerprint(source: str, reference: object) -> str | None:
+    """Identify a direct file or Prowlarr release without storing its raw GUID."""
+    if source not in {"direct_download", "prowlarr"}:
+        return None
+    if not isinstance(reference, str) or not re.fullmatch(
+        rf"source:{source}:[A-Za-z0-9_-]+", reference
+    ):
+        return None
+    return source_reference_fingerprint(reference)
 
 
 def candidate_fingerprint(candidate: ReleaseCandidate) -> str:
@@ -80,6 +123,10 @@ def candidate_fingerprint(candidate: ReleaseCandidate) -> str:
         identity = f"infohash:{candidate.info_hash.strip().casefold()}"
     elif candidate.nzb_id:
         identity = f"nzb:{candidate.nzb_id.strip()}"
+    elif reference := file_reference_fingerprint(
+        source, candidate.metadata.get("payload_reference")
+    ):
+        return reference
     elif candidate.download_url:
         url_digest = hashlib.sha256(_safe_url_identity(candidate.download_url).encode()).hexdigest()
         identity = f"url-sha256:{url_digest}"
@@ -173,7 +220,10 @@ def evaluate_candidate(
     allowed_indexers = tuple(normalize_release_text(value) for value in profile.allowed_indexers)
     allowed_languages = tuple(normalize_release_text(value) for value in profile.allowed_languages)
 
-    if fingerprint in blocked_fingerprints:
+    if fingerprint in blocked_fingerprints or (
+        candidate.source in {"direct_download", "prowlarr"}
+        and _legacy_file_blocked(candidate, normalized_title, blocked_fingerprints)
+    ):
         reasons.append("blocked_release")
     if not normalized_title or (expected_title and expected_title not in normalized_title):
         reasons.append("title_mismatch")
@@ -273,6 +323,21 @@ def evaluate_candidate(
         format_rank=format_rank,
         source_priority=source_priority,
     )
+
+
+def _legacy_file_blocked(candidate: ReleaseCandidate, title: str, blocked: frozenset[str]) -> bool:
+    """Respect unlinked (including global) pre-reference blocks when no file ID is known."""
+    if not blocked:
+        return False
+    if (
+        f"{candidate.source}:release:{title}:0" in blocked
+        or f"{candidate.source}:release:{title}:{candidate.size_bytes or 0}" in blocked
+    ):
+        return True
+    if not candidate.download_url:
+        return False
+    digest = hashlib.sha256(_safe_url_identity(candidate.download_url).encode()).hexdigest()
+    return f"{candidate.source}:url-sha256:{digest}" in blocked
 
 
 def rank_candidates(

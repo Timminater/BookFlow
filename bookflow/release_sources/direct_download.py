@@ -566,6 +566,65 @@ class SearchUnavailableError(SourceUnavailableError):
     """Raised when Anna's Archive cannot be reached via any mirror/DNS."""
 
 
+class SearchEndpointMissingError(SearchUnavailableError):
+    """The configured search page returned HTTP 404."""
+
+
+class SearchEndpointGoneError(SearchUnavailableError):
+    """The configured search page returned HTTP 410."""
+
+
+class SearchLayoutError(SearchUnavailableError):
+    """The response did not contain a result table or explicit empty state."""
+
+
+_SEARCH_PAUSE_SECONDS = 3600
+_search_pauses: dict[str, tuple[float, int]] = {}
+_pause_lock = threading.Lock()
+
+
+def _search_page(url: str, selector: network.AAMirrorSelector) -> str:
+    """Pause only missing search endpoints, leaving individual file URLs alone."""
+    while True:
+        base = selector.current_base
+        now = time.monotonic()
+        with _pause_lock:
+            until, status = _search_pauses.get(base, (0.0, 0))
+            if until <= now:
+                _search_pauses.pop(base, None)
+        if until <= now:
+            try:
+                response = downloader.html_get_page(
+                    url, selector=selector, allow_bypasser_fallback=True, raise_on_missing=True
+                )
+            except downloader.MissingPageError as exc:
+                status = exc.status
+                with _pause_lock:
+                    _search_pauses[selector.current_base] = (
+                        time.monotonic() + _SEARCH_PAUSE_SECONDS,
+                        status,
+                    )
+                logger.warning(
+                    "Direct Download search returned HTTP %s, pausing endpoint for 1 hour", status
+                )
+            else:
+                if not response:
+                    raise SearchUnavailableError("Direct Download search is unavailable.")
+                return _html_response_text(response)
+        # Don't rewrite persisted mirror preferences on every scheduled request
+        # while all configured search pages are paused.
+        with _pause_lock:
+            if all(_search_pauses.get(mirror, (0.0, 0))[0] > now for mirror in selector.aa_urls):
+                break
+        # Honor a pinned source. A missing HTTP route is not a DNS failure.
+        next_base, _ = selector.next_mirror_or_rotate_dns(allow_dns=False)
+        if not next_base:
+            break
+    if status == HTTPStatus.GONE:
+        raise SearchEndpointGoneError("Direct Download search returned HTTP 410. Retrying later.")
+    raise SearchEndpointMissingError("Direct Download search returned HTTP 404. Retrying later.")
+
+
 def search_books(query: str, filters: SearchFilters) -> list[BrowseRecord]:
     """Search for books matching the query.
 
@@ -628,25 +687,15 @@ def search_books(query: str, filters: SearchFilters) -> list[BrowseRecord]:
         f"{filters_query}"
     )
 
-    # AA increasingly protects search pages with a browser challenge. Try the
-    # configured mirrors first, then let the existing bypasser solve a 403 and
-    # cache its cookies for subsequent searches.
-    html = downloader.html_get_page(url, selector=selector, allow_bypasser_fallback=True)
-    if not html:
-        # Network/mirror exhaustion path bubbles up so API can notify clients
-        msg = "Unable to reach download source. Network restricted or mirrors are blocked."
-        raise SearchUnavailableError(msg)
-
-    soup = BeautifulSoup(_html_response_text(html), "html.parser")
+    html = _search_page(url, selector)
+    soup = BeautifulSoup(html, "html.parser")
     tbody = soup.find("table")
 
     if tbody is None:
         if "No files found." in html:
             logger.info("No books found for query: %s", query)
             return []
-        logger.warning("No results table found for query: %s", query)
-        msg = "No books found. Please try another query."
-        raise RuntimeError(msg)
+        raise SearchLayoutError("Direct Download returned an unrecognized search page.")
     if not isinstance(tbody, Tag):
         msg = f"Expected results table tag, got {type(tbody).__name__}"
         raise TypeError(msg)
@@ -656,6 +705,9 @@ def search_books(query: str, filters: SearchFilters) -> list[BrowseRecord]:
         book = _parse_search_result_row(line_tr)
         if book:
             books.append(book)
+
+    if not books and "No files found." not in html:
+        raise SearchLayoutError("Direct Download returned an unrecognized result table.")
 
     if path_language_enabled and requested_langs:
         books = [b for b in books if _book_matches_requested_languages(b.language, requested_langs)]
@@ -1700,6 +1752,21 @@ def _parse_countdown_seconds_from_element(element: Tag) -> int | None:
     return None
 
 
+def _record_size_bytes(size: str | None) -> int | None:
+    """Convert displayed sizes using BookFlow's binary size convention."""
+    if not size:
+        return None
+    match = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*([KMGT]I?B|B|BYTES?)?\s*", size, re.IGNORECASE)
+    if not match:
+        return None
+    amount, unit = match.groups()
+    power = "BKMGT".index((unit or "B")[0].upper())
+    value = float(amount.replace(",", ".")) * 1024**power
+    if not 0 < value < 2**63:
+        return None
+    return round(value) or None
+
+
 def _browse_record_to_release(record: BrowseRecord) -> Release:
     """Convert a browse record to a Release object.
 
@@ -1712,6 +1779,7 @@ def _browse_record_to_release(record: BrowseRecord) -> Release:
         format=record.format,
         language=record.language,  # Top-level language for filtering
         size=record.size,
+        size_bytes=_record_size_bytes(record.size),
         download_url=record.download_urls[0] if record.download_urls else None,
         info_url=f"{network.get_aa_base_url()}/md5/{record.id}",
         protocol=ReleaseProtocol.HTTP,

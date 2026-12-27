@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -104,8 +104,9 @@ class DurableJobService:
         payload: dict[str, Any],
         run_at: datetime | None = None,
         max_attempts: int = 3,
+        transaction: sqlite3.Connection | None = None,
     ) -> DurableJob:
-        """Create a job once; repeated enqueue calls for a key return the original."""
+        """Create a job once, optionally as part of the caller's domain transaction."""
         if not job_key:
             raise ValueError("job_key must not be empty")
         if not job_type:
@@ -116,7 +117,9 @@ class DurableJobService:
         now = _utc_now()
         due_at = _as_utc(run_at) if run_at is not None else now
         payload_json = _canonical_json(payload)
-        with self._connection() as connection:
+        with (
+            nullcontext(transaction) if transaction is not None else self._connection()
+        ) as connection:
             connection.execute(
                 """
                 INSERT INTO background_jobs (
