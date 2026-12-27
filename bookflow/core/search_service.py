@@ -16,12 +16,17 @@ from bookflow.core.release_candidates import (
     ReleaseCandidate,
     ReleaseProfile,
     candidate_fingerprint,
+    decode_source_reference,
+    encode_source_reference,
     evaluate_candidate,
+    file_reference_fingerprint,
     source_reference_fingerprint,
 )
 
 if TYPE_CHECKING:
     from os import PathLike
+
+    from bookflow.core.durable_jobs import DurableJobService
 
 SearchSource = Callable[[], list[ReleaseCandidate]]
 _OPAQUE_REFERENCE = re.compile(r"^[A-Za-z0-9:_-]{1,256}$")
@@ -29,6 +34,26 @@ _OPAQUE_REFERENCE = re.compile(r"^[A-Za-z0-9:_-]{1,256}$")
 # browser and solve the challenge. Keep the aggregate search window long enough
 # for those sources while still bounding interactive and scheduled searches.
 DEFAULT_SEARCH_TIMEOUT_SECONDS = 60.0
+
+_DETECTION_CONFIDENCE = {
+    "field": "high",
+    "mam": "high",
+    "title": "medium",
+    "unknown": "none",
+    "conflict": "none",
+}
+
+
+def safe_detection_metadata(source: str, metadata: object) -> dict[str, str]:
+    """Keep only recognized provenance labels, never raw indexer attributes."""
+    labels: dict[str, str] = {}
+    if source == "prowlarr" and isinstance(metadata, dict):
+        for field in ("format", "language"):
+            origin = metadata.get(f"{field}_source")
+            if isinstance(origin, str) and origin in _DETECTION_CONFIDENCE:
+                labels[f"{field}_source"] = origin
+                labels[f"{field}_confidence"] = _DETECTION_CONFIDENCE[origin]
+    return labels
 
 
 class SearchServiceError(RuntimeError):
@@ -45,6 +70,87 @@ def _required_search_run_id(cursor: sqlite3.Cursor) -> int:
     return cursor.lastrowid
 
 
+def _upgrade_file_identities(conn: sqlite3.Connection, request_process_id: int) -> None:
+    """Keep 1.6.4 candidate IDs and their local blocks when switching to file IDs.
+
+    A later search in 1.6.4 could overwrite the payload of an attempted
+    title/size key. Prefer the actual job ID in that case. Unlinked and
+    global blocks stay untouched.
+    """
+    rows = conn.execute(
+        """SELECT c.id, c.source, c.indexer, c.fingerprint, c.payload_reference,
+                  (SELECT a.external_job_id FROM request_attempts a
+                   WHERE a.request_process_id=c.request_process_id AND a.candidate_id=c.id
+                     AND a.client_type='legacy_queue' AND a.external_job_id GLOB c.source || ':?*'
+                   ORDER BY a.id DESC LIMIT 1) AS job
+           FROM release_candidates c
+           WHERE c.request_process_id=? AND c.source IN ('direct_download','prowlarr')
+             AND (c.fingerprint GLOB c.source || ':release:*'
+                  OR c.fingerprint GLOB c.source || ':url-sha256:*')
+           ORDER BY job IS NULL, c.id""",
+        (request_process_id,),
+    ).fetchall()
+    for row in rows:
+        reference = row["payload_reference"]
+        if row["job"]:
+            reference = encode_source_reference(row["source"], row["job"].split(":", 1)[1])
+        identity = file_reference_fingerprint(row["source"], reference)
+        if not identity:
+            continue
+        if row["source"] == "prowlarr":
+            # The old no-GUID fallback used Python's process-randomized
+            # hash(title). It cannot safely narrow a title/size block.
+            try:
+                guid = decode_source_reference(reference, expected_source="prowlarr")
+            except ValueError:
+                continue
+            if re.fullmatch(rf"{re.escape(str(row['indexer']))}:-?\d+", guid):
+                continue
+        conn.execute(
+            """UPDATE OR IGNORE blocked_releases SET fingerprint=?
+               WHERE request_process_id=? AND fingerprint=? AND unblocked_at IS NULL""",
+            (identity, request_process_id, row["fingerprint"]),
+        )
+        updated = conn.execute(
+            """UPDATE OR IGNORE release_candidates
+               SET fingerprint=?, payload_reference=?,
+                   normalized_json=json_set(normalized_json, '$.source_reference_fingerprint', ?)
+               WHERE id=?""",
+            (identity, reference, identity, row["id"]),
+        ).rowcount
+        if not updated:
+            # Two old mirror URLs can share a file ID. Retain the historical
+            # row for attempt references without offering a second download.
+            conn.execute(
+                """UPDATE release_candidates SET accepted=0,
+                       reject_reasons_json='["duplicate_release"]' WHERE id=?""",
+                (row["id"],),
+            )
+
+
+def blocked_fingerprints(conn: sqlite3.Connection, request_process_id: int) -> frozenset[str]:
+    """Use the same scoped exclusions for ISBN fallback and final ranking."""
+    return frozenset(
+        row["fingerprint"]
+        for row in conn.execute(
+            """
+            SELECT fingerprint FROM blocked_releases
+            WHERE unblocked_at IS NULL AND (
+                scope = 'global' OR request_process_id = ?
+                OR (
+                    reason = 'incorrect_library_file' AND EXISTS (
+                        SELECT 1 FROM request_processes original
+                        JOIN request_processes current ON current.id=? AND current.book_id=original.book_id
+                        WHERE original.id=blocked_releases.request_process_id
+                    )
+                )
+            )
+            """,
+            (request_process_id, request_process_id),
+        )
+    )
+
+
 class SearchService:
     """Run independent sources concurrently and persist normalized results."""
 
@@ -58,7 +164,9 @@ class SearchService:
         conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
-    def create_queued_run(self, request_process_id: int) -> dict[str, Any]:
+    def create_queued_run(
+        self, request_process_id: int, *, jobs: DurableJobService | None = None
+    ) -> dict[str, Any]:
         """Reserve an interactive run before its durable worker starts.
 
         Returning this durable identifier lets callers poll one immutable
@@ -70,13 +178,36 @@ class SearchService:
             process = conn.execute(
                 "SELECT status FROM request_processes WHERE id = ?", (request_process_id,)
             ).fetchone()
-            if process is None or process["status"] in {"completed", "cancelled", "failed"}:
+            if process is None or process["status"] in {
+                "completed",
+                "cancelled",
+                "failed",
+                "downloading",
+                "importing",
+            }:
                 _raise_search("Request process is not searchable")
             cursor = conn.execute(
                 "INSERT INTO request_search_runs(request_process_id, status, source_count) VALUES (?, 'running', 0)",
                 (request_process_id,),
             )
             run_id = _required_search_run_id(cursor)
+            if jobs is not None:
+                # Publish the polling ID and its work atomically. A due monitor
+                # must not start a second, automatic download during this review.
+                conn.execute(
+                    "UPDATE request_processes SET next_search_at=NULL WHERE id=?",
+                    (request_process_id,),
+                )
+                jobs.enqueue(
+                    job_key=f"search-request:{request_process_id}:interactive:{run_id}",
+                    job_type="search_request",
+                    payload={
+                        "request_process_id": request_process_id,
+                        "search_run_id": run_id,
+                        "interactive": True,
+                    },
+                    transaction=conn,
+                )
             row = conn.execute(
                 "SELECT * FROM request_search_runs WHERE id = ?", (run_id,)
             ).fetchone()
@@ -119,6 +250,7 @@ class SearchService:
                     SearchService._safe_payload_reference(candidate)
                 ),
                 "title": candidate.title,
+                **safe_detection_metadata(candidate.source, candidate.metadata),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -134,8 +266,6 @@ class SearchService:
         search_run_id: int | None = None,
     ) -> dict[str, Any]:
         """Run a search now; one broken source cannot discard other results."""
-        if not sources:
-            raise ValueError("At least one search source is required")
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
 
@@ -149,12 +279,27 @@ class SearchService:
             ).fetchone()
             if request_process is None:
                 _raise_search("Request not found")
-            if request_process["status"] in {"completed", "cancelled", "failed"}:
-                _raise_search("Completed or cancelled request cannot be searched")
+            if request_process["status"] in {
+                "completed",
+                "cancelled",
+                "failed",
+                "downloading",
+                "importing",
+            }:
+                _raise_search("Request process is no longer searchable")
+            if (
+                search_run_id is not None
+                and conn.execute(
+                    """SELECT 1 FROM request_search_runs WHERE request_process_id=? AND id>?
+                   AND (source_count>0 OR status IN ('completed','partial'))""",
+                    (request_process_id, search_run_id),
+                ).fetchone()
+            ):
+                _raise_search("A newer search has already started")
             conn.execute(
                 """
                 UPDATE request_processes
-                SET status = 'searching', last_search_at = ?, updated_at = ?
+                SET status = 'searching', last_search_at = ?, updated_at = ?, error_code=NULL
                 WHERE id = ?
                 """,
                 (started_at, started_at, request_process_id),
@@ -174,37 +319,22 @@ class SearchService:
                 ).rowcount
                 if claimed != 1:
                     _raise_search("Search run is no longer active")
-            blocked = frozenset(
-                row["fingerprint"]
-                for row in conn.execute(
-                    """
-                    SELECT fingerprint FROM blocked_releases
-                    WHERE unblocked_at IS NULL AND (
-                        scope = 'global' OR request_process_id = ?
-                        OR (
-                            reason = 'incorrect_library_file' AND EXISTS (
-                                SELECT 1 FROM request_processes original
-                                JOIN request_processes current ON current.id=? AND current.book_id=original.book_id
-                                WHERE original.id=blocked_releases.request_process_id
-                            )
-                        )
-                    )
-                    """,
-                    (request_process_id, request_process_id),
-                ).fetchall()
-            )
+            _upgrade_file_identities(conn, request_process_id)
+            blocked = blocked_fingerprints(conn, request_process_id)
             conn.commit()
         except Exception:
             conn.rollback()
             conn.close()
             raise
 
-        executor = ThreadPoolExecutor(max_workers=min(len(sources), 8))
+        # A reserved interactive run must also finish if configuration changed
+        # between enqueue and execution. An empty executor starts no threads.
+        executor = ThreadPoolExecutor(max_workers=max(1, min(len(sources), 8)))
         futures: dict[Future[list[ReleaseCandidate]], str] = {
             executor.submit(source): name for name, source in sources.items()
         }
         done, not_done = wait(futures, timeout=timeout_seconds)
-        errors: dict[str, str] = {}
+        errors: dict[str, str] = {} if sources else {"configuration": "no_enabled_sources"}
         candidates: list[ReleaseCandidate] = []
         for future in done:
             source_name = futures[future]
@@ -231,10 +361,12 @@ class SearchService:
             )
             existing = evaluated_by_fingerprint.get(evaluation.fingerprint)
             if existing is None or (
+                evaluation.accepted,
                 evaluation.total_score,
                 candidate.seeders or 0,
                 candidate.source,
             ) > (
+                existing[1].accepted,
                 existing[1].total_score,
                 existing[0].seeders or 0,
                 existing[0].source,
@@ -246,6 +378,29 @@ class SearchService:
         accepted_count = sum(evaluation.accepted for _, evaluation in evaluated_candidates)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Do not undo a cancellation, a manual selection or a newer search
+            # that took place while the external providers were running.
+            current = conn.execute(
+                """SELECT 1 FROM request_processes p WHERE p.id=? AND p.status='searching'
+                   AND NOT EXISTS (SELECT 1 FROM request_search_runs r
+                                   WHERE r.request_process_id=p.id AND r.id>? AND r.source_count>0)""",
+                (request_process_id, search_run_id),
+            ).fetchone()
+            if not current:
+                errors = {"scheduler": "search_superseded"}
+                conn.execute(
+                    """UPDATE request_search_runs SET status='failed', completed_at=?, errors_json=?
+                       WHERE id=? AND status='running'""",
+                    (completed_at, json.dumps(errors), search_run_id),
+                )
+                conn.commit()
+                return {
+                    "search_run_id": search_run_id,
+                    "status": "superseded",
+                    "accepted_count": 0,
+                    "candidate_count": 0,
+                    "errors": errors,
+                }
             for candidate, evaluation in evaluated_candidates:
                 conn.execute(
                     """
@@ -258,6 +413,16 @@ class SearchService:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(request_process_id, fingerprint) DO UPDATE SET
                         search_run_id = excluded.search_run_id,
+                        title = excluded.title,
+                        indexer = excluded.indexer,
+                        author = excluded.author,
+                        isbn = excluded.isbn,
+                        language = excluded.language,
+                        file_format = excluded.file_format,
+                        protocol = excluded.protocol,
+                        size_bytes = excluded.size_bytes,
+                        seeders = excluded.seeders,
+                        publish_year = excluded.publish_year,
                         accepted = excluded.accepted,
                         total_score = excluded.total_score,
                         score_components_json = excluded.score_components_json,
@@ -289,12 +454,16 @@ class SearchService:
                     ),
                 )
 
-            if errors and not evaluated_candidates:
+            # A responding provider with zero hits still completed its search.
+            error_code = None
+            if not sources or len(errors) == len(sources):
                 run_status = "failed"
                 request_process_status = "needs_attention"
+                error_code = "sources_unavailable" if sources else "no_enabled_sources"
             elif errors:
                 run_status = "partial"
                 request_process_status = "searching" if accepted_count else "waiting_for_release"
+                error_code = "partial_source_failure"
             else:
                 run_status = "completed"
                 request_process_status = "searching" if accepted_count else "waiting_for_release"
@@ -315,10 +484,10 @@ class SearchService:
             conn.execute(
                 """
                 UPDATE request_processes
-                SET status = ?, updated_at = ?
+                SET status = ?, error_code = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (request_process_status, completed_at, request_process_id),
+                (request_process_status, error_code, completed_at, request_process_id),
             )
             conn.commit()
         except Exception:

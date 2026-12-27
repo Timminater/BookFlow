@@ -7,11 +7,10 @@ import sqlite3
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 
-from bookflow.core.book_groups import equivalent_book_ids
 from bookflow.core.release_candidates import source_reference_fingerprint
 from bookflow.core.release_profile_service import profile_snapshot_from_row, snapshot_hash
 from bookflow.core.request_runtime import encode_source_reference
-from bookflow.core.request_workflow_service import RequestWorkflowError
+from bookflow.core.request_workflow_service import RequestWorkflowError, RequestWorkflowService
 from bookflow.core.requests_service import RequestServiceError, enforce_request_limits
 
 
@@ -27,11 +26,8 @@ def replace_incorrect_file(
             "SELECT * FROM book_files WHERE id=? AND book_id=? AND content_type='ebook'",
             (file_id, book_id),
         ).fetchone()
-        library_books = {
-            row[0]
-            for row in conn.execute("SELECT book_id FROM user_library WHERE user_id=?", (user_id,))
-        }
-        if file is None or not library_books.intersection(equivalent_book_ids(conn, book_id)):
+        members = RequestWorkflowService.library_members(conn, book_id)
+        if file is None or user_id not in members:
             raise RequestWorkflowError(
                 "File not found in your library", code="file_not_found", status_code=404
             )
@@ -154,6 +150,9 @@ def replace_incorrect_file(
             (source_id, source_id, user_id),
         ).fetchall()
         for recipient in recipients:
+            if recipient["user_id"] not in members:
+                # Historical downloads survive a deliberate removal from the shelf.
+                continue
             _queue_recipient(conn, process_id, book_id, profile_values, recipient, now)
             if recipient["add_to_kobo"]:
                 _remove_kobo_file(conn, int(recipient["user_id"]), book_id, now)

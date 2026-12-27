@@ -197,13 +197,6 @@ const SettingsModalSession = ({
   const [showMobileDetail, setShowMobileDetail] = useState(false);
   const [securityAccessError, setSecurityAccessError] = useState<string | null>(null);
 
-  useDependencyEffect(() => {
-    const requestedTab = new URLSearchParams(location.search).get('tab');
-    if (requestedTab === 'system-operations' || requestedTab === 'system_operations') {
-      setSelectedTab('system_operations');
-    }
-  }, [location.search, setSelectedTab]);
-
   const handleClose = useCallback(() => {
     setShowMobileDetail(false);
     onMobileDetailChange(false, null);
@@ -225,6 +218,15 @@ const SettingsModalSession = ({
     },
     [handleBack, isMobile, onMobileDetailChange, setSelectedTab],
   );
+
+  useDependencyEffect(() => {
+    const requestedTab = new URLSearchParams(location.search).get('tab');
+    if (requestedTab === 'system-operations' || requestedTab === 'system_operations') {
+      handleSelectTab('system_operations');
+    } else if (requestedTab === 'download_sources') {
+      handleSelectTab('download_sources');
+    }
+  }, [location.search, handleSelectTab]);
 
   const handleSave = useCallback(async () => {
     if (!selectedTab) return;

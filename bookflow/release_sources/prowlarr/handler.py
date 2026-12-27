@@ -307,7 +307,9 @@ class ProwlarrHandler(ExternalClientHandler):
             raw_release = get_release(release.source_id)
             if raw_release is None:
                 continue
-            if not self._raw_release_matches_task(raw_release, task.task_id):
+            if release.source_id != task.task_id and not self._raw_release_matches_task(
+                raw_release, task.task_id
+            ):
                 continue
 
             cache_release(task.task_id, raw_release)

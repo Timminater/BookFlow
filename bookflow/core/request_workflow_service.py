@@ -7,6 +7,8 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Never
 
+from bookflow.core.book_groups import equivalent_book_ids
+from bookflow.core.durable_jobs import DurableJobService
 from bookflow.core.release_profile_service import (
     ReleaseProfileError,
     ReleaseProfileService,
@@ -43,6 +45,10 @@ ACTIVE_REQUEST_PROCESS_STATUSES = tuple(
 )
 
 
+BOOK_AVAILABLE_JOB = "request_book_available"
+ADD_TO_KOBO_JOB = "request_add_to_kobo"
+
+
 class RequestWorkflowError(ValueError):
     """Domain error with an HTTP-compatible status and stable code."""
 
@@ -67,6 +73,59 @@ class RequestWorkflowService:
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = str(db_path)
+
+    @staticmethod
+    def library_members(conn: sqlite3.Connection, book_id: int) -> set[int]:
+        return {
+            row[0]
+            for related_id in equivalent_book_ids(conn, book_id)
+            for row in conn.execute(
+                "SELECT user_id FROM user_library WHERE book_id=?", (related_id,)
+            )
+        }
+
+    @staticmethod
+    def withdraw_missing_replacements(conn: sqlite3.Connection, book_id: int) -> set[int]:
+        """Recheck automatic replacements, including those queued before an upgrade."""
+        requests = conn.execute(
+            """SELECT q.id, q.user_id FROM requests q
+               JOIN incorrect_file_reports i ON i.request_process_id=q.request_process_id
+               WHERE q.book_id=? AND q.status='approved' AND q.approval_source IS NULL""",
+            (book_id,),
+        ).fetchall()
+        if not requests:
+            return set()
+        members = RequestWorkflowService.library_members(conn, book_id)
+        withdrawn = {q["id"] for q in requests if q["user_id"] not in members}
+        for request_id in withdrawn:
+            conn.execute(
+                "UPDATE requests SET status='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (request_id,),
+            )
+            conn.execute("DELETE FROM request_process_recipients WHERE request_id=?", (request_id,))
+        return withdrawn
+
+    @staticmethod
+    def cancel_attempts(conn: sqlite3.Connection, process_id: int) -> None:
+        conn.execute(
+            """UPDATE request_attempts SET status='cancelled', completed_at=CURRENT_TIMESTAMP,
+                   updated_at=CURRENT_TIMESTAMP WHERE request_process_id=?
+                   AND status IN ('queued','submitted','downloading','importing','retry_scheduled')""",
+            (process_id,),
+        )
+
+    @staticmethod
+    def remove_recipient(conn: sqlite3.Connection, request_id: int, process_id: int) -> None:
+        conn.execute("DELETE FROM request_process_recipients WHERE request_id=?", (request_id,))
+        cancelled = conn.execute(
+            """UPDATE request_processes SET status='cancelled',monitoring_enabled=0,
+                   active_request_attempt_id=NULL, updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND status NOT IN ('completed','cancelled','failed')
+                 AND NOT EXISTS (SELECT 1 FROM request_process_recipients WHERE request_process_id=?)""",
+            (process_id, process_id),
+        )
+        if cancelled.rowcount:
+            RequestWorkflowService.cancel_attempts(conn, process_id)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path)
@@ -476,70 +535,113 @@ class RequestWorkflowService:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            request_process = self._load_required(conn, "request_processes", request_process_id)
-            file_row = conn.execute(
-                "SELECT * FROM book_files WHERE id = ? AND import_status = 'imported'",
-                (file_id,),
-            ).fetchone()
-            if (
-                file_row is None
-                or file_row["book_id"] != request_process["book_id"]
-                or file_row["content_type"] != request_process["content_type"]
-            ):
-                _raise_domain(
-                    "Imported file does not match the requested Book and content type",
-                    code="invalid_fulfilment_file",
-                    status_code=409,
-                )
-            recipients = conn.execute(
-                "SELECT * FROM request_process_recipients WHERE request_process_id = ?",
-                (request_process_id,),
-            ).fetchall()
-            fulfilled_ids: list[int] = []
-            completed_at = datetime.now(UTC).isoformat(timespec="seconds")
-            for recipient in recipients:
-                conn.execute(
-                    """
-                    INSERT INTO user_file_entitlements (user_id, file_id, request_id, grant_source)
-                    VALUES (?, ?, ?, 'request')
-                    ON CONFLICT(user_id, file_id) DO NOTHING
-                    """,
-                    (recipient["user_id"], file_id, recipient["request_id"]),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO user_library (user_id, book_id)
-                    VALUES (?, ?)
-                    ON CONFLICT(user_id, book_id) DO NOTHING
-                    """,
-                    (recipient["user_id"], request_process["book_id"]),
-                )
-                cursor = conn.execute(
-                    """
-                    UPDATE requests
-                    SET status = 'fulfilled', fulfilled_file_id = ?, fulfilled_at = ?,
-                        updated_at = ?
-                    WHERE id = ? AND status = 'approved'
-                    """,
-                    (file_id, completed_at, completed_at, recipient["request_id"]),
-                )
-                if cursor.rowcount:
-                    fulfilled_ids.append(recipient["request_id"])
-
-            conn.execute(
-                """
-                UPDATE request_processes
-                SET status = 'completed', monitoring_enabled = 0, completed_at = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (completed_at, completed_at, request_process_id),
-            )
+            fulfilled = self._fulfil(conn, request_process_id, file_id)
             conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        else:
-            return fulfilled_ids
+            return fulfilled
         finally:
             conn.close()
+
+    def finish_attempt(self, conn: sqlite3.Connection, attempt_id: int, file_id: int) -> list[int]:
+        """Run under the catalog writer lock, also for a deduplicated file."""
+        attempt = conn.execute(
+            """SELECT a.request_process_id FROM request_attempts a
+               JOIN request_processes p ON p.id=a.request_process_id
+               WHERE a.id=? AND p.active_request_attempt_id=a.id
+                 AND a.status IN ('submitted','downloading','importing')""",
+            (attempt_id,),
+        ).fetchone()
+        if attempt is None:
+            _raise_domain("Attempt is no longer active", code="inactive_request", status_code=409)
+        fulfilled = self._fulfil(conn, attempt["request_process_id"], file_id)
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        conn.execute(
+            """UPDATE request_attempts SET status='completed', imported_file_id=?,
+               updated_at=?, completed_at=? WHERE id=?""",
+            (file_id, now, now, attempt_id),
+        )
+        return fulfilled
+
+    def _fulfil(self, conn: sqlite3.Connection, request_process_id: int, file_id: int) -> list[int]:
+        request_process = self._load_required(conn, "request_processes", request_process_id)
+        if request_process["status"] not in ACTIVE_REQUEST_PROCESS_STATUSES:
+            _raise_domain("Request is no longer active", code="inactive_request", status_code=409)
+        file_row = conn.execute(
+            "SELECT * FROM book_files WHERE id = ? AND import_status = 'imported'",
+            (file_id,),
+        ).fetchone()
+        if (
+            file_row is None
+            or file_row["book_id"] != request_process["book_id"]
+            or file_row["content_type"] != request_process["content_type"]
+        ):
+            _raise_domain(
+                "Imported file does not match the requested Book and content type",
+                code="invalid_fulfilment_file",
+                status_code=409,
+            )
+        recipients = conn.execute(
+            """SELECT r.* FROM request_process_recipients r
+               JOIN requests q ON q.id=r.request_id AND q.user_id=r.user_id
+                 AND q.request_process_id=r.request_process_id
+               WHERE r.request_process_id=? AND q.status='approved'""",
+            (request_process_id,),
+        ).fetchall()
+        if not recipients:
+            _raise_domain("No active recipients", code="inactive_request", status_code=409)
+        withdrawn = self.withdraw_missing_replacements(conn, request_process["book_id"])
+        jobs = DurableJobService(self._db_path)
+        fulfilled_ids: list[int] = []
+        completed_at = datetime.now(UTC).isoformat(timespec="seconds")
+        for recipient in recipients:
+            if recipient["request_id"] in withdrawn:
+                continue
+            conn.execute(
+                """
+                INSERT INTO user_file_entitlements (user_id, file_id, request_id, grant_source)
+                VALUES (?, ?, ?, 'request')
+                ON CONFLICT(user_id, file_id) DO NOTHING
+                """,
+                (recipient["user_id"], file_id, recipient["request_id"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_library (user_id, book_id)
+                VALUES (?, ?)
+                ON CONFLICT(user_id, book_id) DO NOTHING
+                """,
+                (recipient["user_id"], request_process["book_id"]),
+            )
+            cursor = conn.execute(
+                """
+                UPDATE requests
+                SET status = 'fulfilled', fulfilled_file_id = ?, fulfilled_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'approved'
+                """,
+                (file_id, completed_at, completed_at, recipient["request_id"]),
+            )
+            if cursor.rowcount:
+                fulfilled_ids.append(recipient["request_id"])
+                # Persist independent side effects before commit. Neither worker
+                # is allowed to change the success of the original import.
+                effects = [BOOK_AVAILABLE_JOB]
+                if recipient["add_to_kobo_when_available"]:
+                    effects.append(ADD_TO_KOBO_JOB)
+                for effect in effects:
+                    jobs.enqueue(
+                        transaction=conn,
+                        job_key=f"{effect}:{recipient['request_id']}:{file_id}",
+                        job_type=effect,
+                        payload={"request_id": recipient["request_id"], "file_id": file_id},
+                    )
+
+        conn.execute(
+            """
+            UPDATE request_processes
+            SET status = 'completed', active_request_attempt_id=NULL, monitoring_enabled = 0, completed_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (completed_at, completed_at, request_process_id),
+        )
+        return fulfilled_ids

@@ -2190,6 +2190,7 @@ def _record_download_terminal_snapshot(task_id: str, status: QueueStatus, task: 
             file_rows = _build_download_file_rows(task)
             fulfilled_requests = download_history_service.finalize_download_files(
                 task_id=task_id,
+                expected_request_id=normalize_positive_int(getattr(task, "request_id", None)),
                 final_status=final_status,
                 status_message=normalize_optional_text(getattr(task, "status_message", None)),
                 file_rows=file_rows,

@@ -109,7 +109,8 @@ class RequestScheduler:
                 FROM request_processes
                 WHERE monitoring_enabled = 1
                   AND next_search_at IS NOT NULL
-                  AND status IN (?, ?, ?)
+                  AND (status IN (?, ?, ?) OR
+                       (status='needs_attention' AND error_code IN ('sources_unavailable', 'no_enabled_sources')))
                 ORDER BY next_search_at, id
                 """,
                 _MONITORED_STATUSES,
@@ -141,6 +142,7 @@ class RequestScheduler:
         search_run_id: int | None = None,
         retry: bool = False,
         retry_number: int | None = None,
+        after_attempt_id: int | None = None,
         run_at: datetime | None = None,
     ) -> DurableJob:
         """Create one idempotent start or retry attempt job for an request_process."""
@@ -150,6 +152,8 @@ class RequestScheduler:
             raise ValueError("retry_number requires a positive retry attempt")
         job_type = RETRY_ATTEMPT if retry else START_ATTEMPT
         suffix = f":{search_run_id}" if search_run_id is not None else ""
+        if after_attempt_id is not None:
+            suffix += f":after:{after_attempt_id}"
         if retry_number is not None:
             suffix += f":retry:{retry_number}"
         return self._jobs.enqueue(
@@ -221,6 +225,20 @@ class RequestScheduler:
                 if queued_run_id is not None:
                     self._fail_search_run(request_process_id, queued_run_id, exc, now=now)
                 raise
+            if result.get("status") == "superseded":
+                return
+            if result.get("status") == "failed":
+                # Preserve the source error. Retry only monitored requests at
+                # their normal interval, never spin on an already due time.
+                with self._connect() as connection:
+                    connection.execute(
+                        """UPDATE request_processes
+                           SET next_search_at=CASE WHEN monitoring_enabled=1 THEN ? END
+                           WHERE id=? AND status='needs_attention'
+                             AND error_code IN ('sources_unavailable','no_enabled_sources')""",
+                        (_encode(now + self._monitor_interval), request_process_id),
+                    )
+                return
             accepted_count = result.get("accepted_count", 0)
             if not isinstance(accepted_count, int) or accepted_count < 0:
                 raise ValueError("search result accepted_count must be a non-negative integer")
@@ -255,7 +273,7 @@ class RequestScheduler:
                 UPDATE request_processes
                 SET status = 'waiting_for_release', next_search_at = ?, updated_at = ?
                 WHERE id = ?
-                  AND status NOT IN ('completed', 'cancelled', 'failed')
+                  AND status IN ('queued', 'searching', 'waiting_for_release', 'retry_scheduled')
                 """,
                 (_encode(next_search), _encode(now), request_process_id),
             )
@@ -271,7 +289,8 @@ class RequestScheduler:
             next_search = now + self._monitor_interval if bool(row["monitoring_enabled"]) else None
             connection.execute(
                 """UPDATE request_processes SET status='waiting_for_release', next_search_at=?,
-                   updated_at=? WHERE id=?""",
+                   updated_at=? WHERE id=? AND status IN
+                   ('queued','searching','waiting_for_release','retry_scheduled')""",
                 (_encode(next_search) if next_search else None, _encode(now), request_process_id),
             )
 

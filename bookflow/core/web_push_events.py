@@ -24,6 +24,7 @@ def enqueue_web_push(
     event_type: str,
     payload: dict[str, Any],
     event_key: str,
+    retry_errors: bool = False,
 ) -> None:
     """Idempotently persist one eventual personal notification.
 
@@ -48,6 +49,8 @@ def enqueue_web_push(
             payload=json.loads(encoded),
         )
     except sqlite3.Error:
+        if retry_errors:
+            raise
         # Notifications must not roll back an already committed user action;
         # this also keeps isolated older-schema test databases compatible.
         return

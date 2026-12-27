@@ -8,6 +8,7 @@ Tests the utility functions for parsing release metadata.
 import pytest
 
 from bookflow.metadata_providers import BookMetadata
+from bookflow.release_sources import SourceUnavailableError
 from bookflow.release_sources.prowlarr.api import ProwlarrClient
 from bookflow.release_sources.prowlarr.source import (
     ProwlarrSource,
@@ -659,23 +660,25 @@ class TestProwlarrLocalizedQueries:
         assert config.available_indexers is None
         assert config.default_indexers is None
 
-    def test_resolve_indexer_ids_from_names_returns_none_on_lookup_failure(self):
+    def test_resolve_indexer_ids_from_names_reports_lookup_failure(self):
         source = ProwlarrSource()
 
         class FailingClient:
             def get_enabled_indexers_detailed(self, *, raise_on_error=False):
                 raise RuntimeError("indexers unavailable")
 
-        assert source._resolve_indexer_ids_from_names(FailingClient(), ["Alpha"]) is None
+        with pytest.raises(SourceUnavailableError):
+            source._resolve_indexer_ids_from_names(FailingClient(), ["Alpha"])
 
-    def test_get_search_indexer_ids_returns_empty_on_lookup_failure(self):
+    def test_get_search_indexer_ids_reports_lookup_failure(self):
         source = ProwlarrSource()
 
         class FailingClient:
             def get_enabled_indexers_detailed(self, *, raise_on_error=False):
                 raise RuntimeError("indexers unavailable")
 
-        assert source._get_search_indexer_ids(FailingClient(), None, [7000]) == []
+        with pytest.raises(SourceUnavailableError):
+            source._get_search_indexer_ids(FailingClient(), None, [7000])
 
 
 class TestFetchIndexerSeedSettingsFallback:
