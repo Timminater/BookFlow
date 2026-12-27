@@ -20,6 +20,13 @@ from joserfc import jwt
 from joserfc.jwk import OctKey
 
 from bookflow.core.kobo_db import KOB0_DB_SQL, KOBO_AUTH_RATE_LIMIT_SQL, KOBO_DEVICE_SESSIONS_SQL
+from bookflow.core.kobo_delivery import (
+    KOBO_DELIVERY_SQL,
+    Delivery,
+    collection_change,
+    reconcile_collections,
+)
+from bookflow.core.reading_positions import outdated_action, remember_position
 
 _CURSOR_VERSION = 1
 _SYNC_BATCH_SIZE = 100
@@ -109,7 +116,10 @@ class _KoboSQLiteService:
             conn = self._connect()
             try:
                 conn.executescript(
-                    KOB0_DB_SQL + KOBO_AUTH_RATE_LIMIT_SQL + KOBO_DEVICE_SESSIONS_SQL
+                    KOB0_DB_SQL
+                    + KOBO_AUTH_RATE_LIMIT_SQL
+                    + KOBO_DEVICE_SESSIONS_SQL
+                    + KOBO_DELIVERY_SQL
                 )
             finally:
                 conn.close()
@@ -159,6 +169,7 @@ class TokenService(_KoboSQLiteService):
 
     def sign_out_device(self, token_id: int) -> None:
         with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM kobo_delivery WHERE token_id=?", (token_id,))
             conn.execute(
                 """
                 INSERT INTO kobo_device_sessions (token_id, registration_id) VALUES (?, NULL)
@@ -232,6 +243,32 @@ class TokenService(_KoboSQLiteService):
                 raise KoboError("Unable to issue Kobo token") from exc
             finally:
                 conn.close()
+
+    def stage_token(
+        self, conn: sqlite3.Connection, *, user_id: int, device_label: str | None
+    ) -> IssuedKoboToken:
+        """Insert a disabled token within the pairing transaction; it cannot yet authenticate."""
+        token = secrets.token_urlsafe(32)
+        row = conn.execute(
+            """INSERT INTO kobo_tokens(user_id,token_prefix,token_hash,device_label,revoked_at)
+               VALUES (?,?,?,?,?) RETURNING id""",
+            (
+                user_id,
+                token[:12],
+                self._hash_token(token),
+                (device_label or "").strip()[:100] or None,
+                _iso(_now()),
+            ),
+        ).fetchone()
+        return IssuedKoboToken(token_id=row[0], token=token, prefix=token[:12])
+
+    def matches_token(self, token: str, expected_hash: str) -> bool:
+        """Check the patcher's read-back without authenticating a pending credential."""
+        return (
+            token.isascii()
+            and len(token) == 43
+            and hmac.compare_digest(self._hash_token(token), expected_hash)
+        )
 
     def revoke_token(self, *, user_id: int, token_id: int) -> bool:
         """Immediately revoke one user-owned token without exposing its value."""
@@ -507,7 +544,7 @@ class KoboSyncService(_KoboSQLiteService):
         )
 
     def delete_book(self, *, user_id: int, book_id: int, source: str = "user") -> int:
-        """Persist deletion intent as an append-only change, never remove history."""
+        """Release manual selection while respecting any remaining shelf selections."""
         return self._write_change(
             user_id=user_id,
             book_id=book_id,
@@ -517,6 +554,48 @@ class KoboSyncService(_KoboSQLiteService):
             source=source,
             request_id=None,
         )
+
+    def retry_book(self, *, user_id: int, book_id: int) -> int:
+        """Re-offer the current selection without changing its owner, source or format."""
+        return self._write_change(
+            user_id=user_id,
+            book_id=book_id,
+            file_id=None,
+            desired_state="active",
+            preferred_format=None,
+            source="manual",
+            request_id=None,
+            retry=True,
+        )
+
+    def mark_deliveries(self, *, token_id: int, deliveries: list[Delivery]) -> None:
+        """Record one batch atomically, ignoring superseded selections and cursor replays."""
+        now = _iso(_now())
+        with closing(self._connect()) as conn, conn:
+            conn.executemany(
+                """INSERT INTO kobo_delivery(token_id,book_id,file_id,revision,status,reason,updated_at)
+                   SELECT t.id,k.book_id,k.file_id,k.revision,?,?,?
+                   FROM kobo_tokens t JOIN user_kobo_books k ON k.user_id=t.user_id
+                   WHERE t.id=? AND t.revoked_at IS NULL AND k.desired_state='active'
+                     AND k.book_id=? AND k.file_id=? AND k.revision=COALESCE(?,k.revision)
+                   ON CONFLICT(token_id,book_id) DO UPDATE SET file_id=excluded.file_id,
+                     revision=excluded.revision, status=excluded.status, reason=excluded.reason,
+                     updated_at=excluded.updated_at
+                   WHERE kobo_delivery.revision<>excluded.revision OR
+                     kobo_delivery.status<>'requested' OR excluded.status<>'offered'""",
+                [
+                    (
+                        item.status,
+                        item.reason,
+                        now,
+                        token_id,
+                        item.book_id,
+                        item.file_id,
+                        item.revision,
+                    )
+                    for item in deliveries
+                ],
+            )
 
     def _write_change(
         self,
@@ -528,8 +607,11 @@ class KoboSyncService(_KoboSQLiteService):
         preferred_format: str | None,
         source: str,
         request_id: int | None,
+        retry: bool = False,
     ) -> int:
-        if desired_state == "active" and file_id is None:
+        from bookflow.core.smart_shelves import is_shelf_selected
+
+        if desired_state == "active" and file_id is None and not retry:
             raise ValueError("An active Kobo book requires file_id")
         with self._lock:
             conn = self._connect()
@@ -542,6 +624,30 @@ class KoboSyncService(_KoboSQLiteService):
                 if settings is None or not bool(settings["enabled"]):
                     raise KoboEntitlementError("Kobo is not enabled for this user")
                 self._require_book(conn, book_id)
+                if retry:
+                    self._require_active_entitled_kobo_book(conn, user_id=user_id, book_id=book_id)
+                    existing = conn.execute(
+                        "SELECT * FROM user_kobo_books WHERE user_id=? AND book_id=?",
+                        (user_id, book_id),
+                    ).fetchone()
+                    file_id, source = existing["file_id"], existing["source"]
+                    preferred_format, request_id = (
+                        existing["preferred_format"],
+                        existing["request_id"],
+                    )
+                    moment = _now()
+                    accepted = conn.execute(
+                        """INSERT INTO kobo_delivery_retries(user_id,book_id,retry_at) VALUES (?,?,?)
+                           ON CONFLICT(user_id,book_id) DO UPDATE SET retry_at=excluded.retry_at
+                           WHERE retry_at<=?""",
+                        (user_id, book_id, _iso(moment), _iso(moment - timedelta(minutes=1))),
+                    )
+                    if not accepted.rowcount:
+                        raise KoboRateLimitError("Please retry later")
+                elif desired_state == "deleted" and source == "user":
+                    selected = is_shelf_selected(conn, user_id, book_id)
+                    if selected is not None:
+                        source, desired_state, file_id = "smart_shelf", "active", selected
                 if file_id is not None:
                     self._require_entitled_file(
                         conn, user_id=user_id, book_id=book_id, file_id=file_id
@@ -632,28 +738,61 @@ class KoboSyncService(_KoboSQLiteService):
         if row is None:
             raise KoboEntitlementError("File is not entitled for this Kobo user")
 
+    def list_tags(self, *, user_id: int) -> list[dict[str, Any]]:
+        from bookflow.core.smart_shelves import reconcile_kobo_shelves
+
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM user_kobo_settings WHERE user_id=? AND enabled=1", (user_id,)
+            ).fetchone():
+                raise KoboEntitlementError("Kobo is not enabled for this user")
+            reconcile_collections(
+                conn, user_id, reconcile_kobo_shelves(conn, user_id), _iso(_now())
+            )
+            return [
+                collection_change({"payload": dict(row), "created_at": row["updated_at"]}, 0)[
+                    "NewTag"
+                ]["Tag"]
+                for row in conn.execute(
+                    """SELECT tag_id AS id,contents,created_at,first_revision,updated_at
+                       FROM kobo_collections WHERE user_id=? AND contents IS NOT NULL
+                       ORDER BY shelf_id""",
+                    (user_id,),
+                )
+            ]
+
     def sync(
         self, *, user_id: int, cursor: str | None = None, persistent: bool = False
     ) -> KoboSyncBatch:
-        """Return a deterministic initial, incremental or resumed batch of 100 changes."""
+        """Return a deterministic initial, incremental or resumed batch of up to 100 changes."""
+        from bookflow.core.smart_shelves import reconcile_kobo_shelves
+
         with self._lock:
             conn = self._connect()
             try:
+                decoded = (
+                    self._decode_cursor(cursor, user_id=user_id) if cursor is not None else None
+                )
+                reconcile = persistent and (decoded is None or decoded[0] == decoded[1])
+                if reconcile:
+                    conn.execute("BEGIN IMMEDIATE")
                 settings = conn.execute(
                     "SELECT enabled, current_revision FROM user_kobo_settings WHERE user_id = ?",
                     (user_id,),
                 ).fetchone()
                 if settings is None or not bool(settings["enabled"]):
                     raise KoboEntitlementError("Kobo is not enabled for this user")
-                if cursor is None:
-                    high_water = int(settings["current_revision"])
-                    last_revision = 0
-                else:
-                    high_water, last_revision = self._decode_cursor(cursor, user_id=user_id)
-                    if persistent and last_revision == high_water:
-                        high_water = int(settings["current_revision"])
-                    if last_revision > high_water:
-                        raise KoboCursorError("Sync cursor is ahead of the library")
+                high_water, last_revision = decoded or (int(settings["current_revision"]), 0)
+                if last_revision > int(settings["current_revision"]):
+                    raise KoboCursorError("Sync cursor is ahead of the library")
+                if reconcile:
+                    shelves = reconcile_kobo_shelves(conn, user_id)
+                    reconcile_collections(conn, user_id, shelves, _iso(_now()))
+                    high_water = conn.execute(
+                        "SELECT current_revision FROM user_kobo_settings WHERE user_id=?",
+                        (user_id,),
+                    ).fetchone()[0]
                 # Progress has its own immutable table so older installations
                 # retain the strict CHECK constraint on user_kobo_changes.  The
                 # revision stream remains one globally ordered Kobo changelog.
@@ -668,9 +807,18 @@ class KoboSyncService(_KoboSQLiteService):
                            created_at
                     FROM user_kobo_progress_changes
                     WHERE user_id = ? AND revision > ? AND revision <= ?
+                    UNION ALL
+                    SELECT revision, 'collection', shelf_id, NULL,
+                           json_object('id',tag_id,'created_at',created_at,
+                                       'first_revision',first_revision,'contents',contents), updated_at
+                    FROM kobo_collections
+                    WHERE user_id = ? AND revision > ? AND revision <= ?
                     ORDER BY revision ASC LIMIT ?
                     """,
                     (
+                        user_id,
+                        last_revision,
+                        high_water,
                         user_id,
                         last_revision,
                         high_water,
@@ -690,6 +838,7 @@ class KoboSyncService(_KoboSQLiteService):
                         high_water=high_water,
                         last_revision=int(selected[-1]["revision"]) if has_more else high_water,
                     )
+                conn.commit()
                 return KoboSyncBatch(
                     changes=changes,
                     cursor=next_cursor,
@@ -789,7 +938,15 @@ class KoboSyncService(_KoboSQLiteService):
             try:
                 self._require_active_entitled_kobo_book(conn, user_id=user_id, book_id=book_id)
                 row = conn.execute(
-                    "SELECT * FROM user_reading_progress WHERE user_id = ? AND book_id = ?",
+                    """SELECT p.* FROM user_reading_progress p
+                       JOIN user_kobo_books k USING (user_id,book_id)
+                       WHERE p.user_id=? AND p.book_id=? AND (
+                            p.file_id=k.file_id OR (p.file_id IS NULL AND (p.source<>'kobo' OR NOT EXISTS (
+                                SELECT 1 FROM user_kobo_changes c
+                                WHERE c.user_id=p.user_id AND c.book_id=p.book_id
+                                  AND c.change_type='upsert' AND c.file_id IS NOT k.file_id
+                            )))
+                       )""",
                     (user_id, book_id),
                 ).fetchone()
                 if row is None:
@@ -852,12 +1009,9 @@ class KoboSyncService(_KoboSQLiteService):
                             observed_at = observed_at.replace(tzinfo=UTC)
                         observed_at = min(observed_at.astimezone(UTC), _now())
                     if old is not None:
-                        previous_time = datetime.fromisoformat(
-                            str(old["reader_updated_at"] or old["updated_at"])
+                        stale = observed_at is not None and outdated_action(
+                            old, observed_at, _now()
                         )
-                        if previous_time.tzinfo is None:
-                            previous_time = previous_time.replace(tzinfo=UTC)
-                        stale = observed_at is not None and observed_at <= previous_time
                         legacy_backwards = observed_at is None and progress < float(old["progress"])
                         if stale or legacy_backwards:
                             conn.rollback()
@@ -871,6 +1025,7 @@ class KoboSyncService(_KoboSQLiteService):
                     raise ValueError("Progress may only decrease after an explicit reset")  # noqa: TRY301
                 revision = int(settings["current_revision"]) + 1
                 active = int(float(progress) < 100)
+                remember_position(conn, old)
                 local_revision = int(old["revision"]) + 1 if old else 1
                 now = _iso(_now())
                 conn.execute(
@@ -887,7 +1042,7 @@ class KoboSyncService(_KoboSQLiteService):
                         active,
                         local_revision,
                         now,
-                        _iso(observed_at) if observed_at else now,
+                        observed_at.isoformat() if observed_at else now,
                         json.dumps(locator) if locator is not None else None,
                         file_id,
                     ),

@@ -506,3 +506,38 @@ def test_personal_library_search_filters_sort_and_total_are_server_side(tmp_path
     assert result.json["limit"] == 1
     assert invalid.status_code == 400
     assert invalid.json["error"]["code"] == "invalid_library_query"
+
+
+def test_precise_progress_history_is_bounded_and_replays_are_idempotent(tmp_path: Path) -> None:
+    path, user_id, book_id = _database(tmp_path)
+    with sqlite3.connect(path) as conn:
+        file_id = conn.execute("SELECT id FROM book_files WHERE book_id=?", (book_id,)).fetchone()[
+            0
+        ]
+    app = Flask(__name__)
+    register_v1_api(app, database_path=path, resolve_actor=lambda: V1Actor(user_id))
+    client = app.test_client()
+    url = f"/api/v1/users/me/reading-progress/{book_id}"
+    for i in range(1, 8):
+        payload = {
+            "file_id": file_id,
+            "reader_account": f"user:{user_id}",
+            "locator": {"value": f"page:{i}"},
+            "progression": i / 10,
+            "client_updated_at": f"2026-01-0{i}T00:00:00Z",
+        }
+        assert client.patch(url, json=payload).status_code == 200
+        assert client.patch(url, json=payload).json["progress"]["revision"] == i
+    assert client.patch(url, json={**payload, "reader_account": "user:9999"}).status_code == 409
+    positions = client.get(url).json["progress"]["previous_positions"]
+    assert [item["locator"] for item in positions] == [f"page:{i}" for i in range(6, 1, -1)]
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE user_reading_progress SET reader_updated_at='2099-01-01T00:00:00Z'")
+    repaired = client.patch(
+        url, json={**payload, "progression": 0.43, "client_updated_at": "2026-01-08T00:00:00Z"}
+    )
+    assert repaired.json["progress"]["progress"] == 43
+    future = client.patch(url, json={**payload, "client_updated_at": "2099-01-01T00:00:00Z"})
+    assert datetime.fromisoformat(future.json["progress"]["reader_updated_at"]) <= datetime.now(UTC)
+    assert client.delete(url).status_code == 200
+    assert client.get(url).json["progress"]["previous_positions"] == []

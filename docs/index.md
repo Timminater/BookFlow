@@ -17,6 +17,7 @@ Use the guides below to set up the app, connect your library tools, and understa
 ## Core Guides
 
 - [Users & Requests](users-and-requests.md)
+- [Reader upgrade, offline reading and EPUB search](reader-upgrade.md)
 - [Reverse Proxy](reverse-proxy.md)
 - [OIDC](oidc.md)
 - [URL Search Parameters](url-search-parameters.md)

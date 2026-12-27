@@ -25,6 +25,7 @@ class FailureCode(StrEnum):
     CORRUPT = "corrupt"
     PASSWORD_PROTECTED = "password_protected"  # noqa: S105
     WRONG_CONTENT = "wrong_content"
+    AMBIGUOUS_CONTENT = "ambiguous_content"
     EXECUTABLE_CONTENT = "executable_content"
     CREDENTIALS = "credentials"
     CONFIGURATION = "configuration"

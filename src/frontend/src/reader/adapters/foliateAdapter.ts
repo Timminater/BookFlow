@@ -5,6 +5,7 @@ import type {
   ReaderFile,
   ReaderLocator,
   ReaderPreferences,
+  ReaderSearchHit,
   ReaderTocItem,
 } from '../types';
 
@@ -39,6 +40,12 @@ type FoliateView = HTMLElement & {
     next?: () => Promise<void>;
     setStyles?: (css: string) => void;
   };
+  search: (options: {
+    query: string;
+  }) => AsyncIterable<
+    'done' | { progress: number } | { label: string; subitems: Omit<ReaderSearchHit, 'section'>[] }
+  >;
+  clearSearch?: () => void;
   open: (file: File) => Promise<void>;
   init: (options: {
     lastLocation?: string | { fraction: number };
@@ -155,20 +162,56 @@ class FoliateAdapter implements ReaderAdapter {
   private relocateHandler: EventListener | null = null;
   private transformHandler: EventListener | null = null;
   private resourceError: Error | null = null;
+  private reflowing = false;
+  // Foliate strips the renderer reason before publishing its public locator.
+  // Capture it first so delayed layout changes do not become page turns.
+  private readonly onRendererRelocate = (event: Event) => {
+    const detail: unknown = event instanceof CustomEvent ? event.detail : null;
+    this.reflowing = Boolean(
+      detail && typeof detail === 'object' && 'reason' in detail && detail.reason === 'anchor',
+    );
+  };
 
   constructor(kind: ReaderAdapter['kind']) {
     this.kind = kind;
   }
 
-  async open(container: HTMLElement, file: ReaderFile): Promise<void> {
-    const response = await fetch(file.contentUrl, { credentials: 'include' });
-    if (!response.ok) {
-      throw new Error(`The book file could not be loaded (${response.status}).`);
+  // Foliate searches the in-memory EPUB chapter by chapter, including inline
+  // markup and accent-insensitive matches. Nothing is sent to the server.
+  async search(
+    query: string,
+    signal: AbortSignal,
+    onSection: (hits: ReaderSearchHit[]) => void,
+  ): Promise<boolean> {
+    const view = this.view;
+    if (!view || !query.trim() || signal.aborted) return false;
+    let remaining = 250;
+    for await (const result of view.search({ query: query.trim() })) {
+      if (signal.aborted || this.view !== view || result === 'done') break;
+      if ('subitems' in result) {
+        const hits = result.subitems
+          .slice(0, remaining)
+          .map(({ cfi, excerpt }) => ({ section: result.label, cfi, excerpt }));
+        onSection(hits);
+        remaining -= hits.length;
+        if (!remaining) return true;
+      }
     }
-    const blob = await response.blob();
-    const source = new File([blob], fileName(file), {
-      type: response.headers.get('Content-Type') || blob.type,
-    });
+    return false;
+  }
+
+  clearSearch(): void {
+    this.view?.clearSearch?.();
+  }
+
+  async open(container: HTMLElement, file: ReaderFile): Promise<void> {
+    let blob = file.content;
+    if (!blob) {
+      const response = await fetch(file.contentUrl, { credentials: 'include' });
+      if (!response.ok) throw new Error(`The book file could not be loaded (${response.status}).`);
+      blob = await response.blob();
+    }
+    const source = new File([blob], fileName(file), { type: blob.type });
     // The custom element is registered by foliate-js above.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     const view = document.createElement('foliate-view') as FoliateView;
@@ -179,7 +222,8 @@ class FoliateAdapter implements ReaderAdapter {
       const locator = locatorFromLocation(event.detail);
       if (!locator) return;
       this.locator = locator;
-      for (const listener of this.listeners) listener(locator);
+      const reported = this.reflowing ? { ...locator, presentationOnly: true } : locator;
+      for (const listener of this.listeners) listener(reported);
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     }) as EventListener;
     view.addEventListener('relocate', this.relocateHandler);
@@ -187,6 +231,7 @@ class FoliateAdapter implements ReaderAdapter {
     this.view = view;
     try {
       await view.open(source);
+      view.renderer?.addEventListener?.('relocate', this.onRendererRelocate, true);
 
       // EPUB resources are transformed lazily. Degrade optional assets without
       // hiding required document failures. Fixed-layout publications also need
@@ -266,6 +311,8 @@ class FoliateAdapter implements ReaderAdapter {
     if (this.view?.book?.transformTarget && this.transformHandler) {
       this.view.book.transformTarget.removeEventListener('data', this.transformHandler);
     }
+    this.view?.renderer?.removeEventListener?.('relocate', this.onRendererRelocate, true);
+    this.reflowing = false;
     this.view?.close();
     this.view?.remove();
     this.view = null;

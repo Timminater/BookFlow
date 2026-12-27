@@ -6,6 +6,8 @@ import { useLanguage } from '../contexts/LanguageContext';
 import { useBulkLibrarySelection } from '../hooks/useBulkLibrarySelection';
 import { useDependencyEffect } from '../hooks/useMountEffect';
 import { useOfflineReading } from '../library/offline/OfflineReadingCoordinator';
+import { SeriesNext } from '../library/SeriesNext';
+import { readingOrigin } from '../reader/readerProgress';
 import { v1Api } from '../services/v1Api';
 import type {
   V1CatalogBook,
@@ -22,7 +24,7 @@ import {
 } from './dashboardData';
 
 export const DashboardPage = () => {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [recent, setRecent] = useState<V1CatalogBook[]>([]);
   const [requests, setRequests] = useState<V1UserRequest[]>([]);
   const [reading, setReading] = useState<V1ReadingProgress[]>([]);
@@ -155,12 +157,14 @@ export const DashboardPage = () => {
                 }
                 badgeTone="green"
                 progress={item.progress}
+                progressDetail={readingOrigin(item, language)}
               />
             );
           })}
         </DashboardShelf>
       )}
 
+      <SeriesNext />
       <DashboardShelf
         id="trending-heading"
         title={t('dashboard.trendingShelf')}

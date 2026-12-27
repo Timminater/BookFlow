@@ -30,6 +30,15 @@ export const getReaderProgress = async (
       completed: progress.completed ?? progress.active === 0,
       updatedAt: progress.reader_updated_at ?? progress.updated_at,
       fileId: progress.file_id ?? null,
+      source: progress.source,
+      previousPositions: progress.previous_positions
+        ?.filter((item) => item.file_id === fileId)
+        .map((item) => ({
+          value: item.locator,
+          progression: item.progression,
+          source: item.source,
+          updatedAt: item.read_at,
+        })),
     };
   } catch {
     return null;
@@ -41,11 +50,13 @@ export const readerLocatorForOpen = (
   serverProgress: ReaderProgress | null,
 ): ReaderLocator | null => {
   const localTime = Date.parse(localLocator?.updatedAt ?? '');
+  // A corrected device clock must not let an old, future-dated checkpoint win.
+  if (localTime > Date.now() + 60_000) localLocator = null;
   const serverTime = Date.parse(serverProgress?.updatedAt ?? '');
   if (
     serverProgress &&
     Number.isFinite(serverTime) &&
-    (!Number.isFinite(localTime) || serverTime > localTime)
+    (!localLocator || !Number.isFinite(localTime) || serverTime >= localTime)
   ) {
     return { value: serverProgress.value, progression: serverProgress.progression };
   }

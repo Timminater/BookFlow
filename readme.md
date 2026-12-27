@@ -15,7 +15,9 @@ clients, and library destinations; BookFlow coordinates the workflow between
 them.
 
 See [Releases](https://github.com/Timminater/BookFlow/releases) for the latest
-version and upgrade notes.
+version and upgrade notes. If your readers use offline mode, have them
+[reconnect before upgrading](docs/reader-upgrade.md) so that pending positions
+are sent from their original accounts.
 
 ## Highlights
 
@@ -38,19 +40,23 @@ version and upgrade notes.
   Books, Apple Books, KB/Nationale Bibliotheek, and DBNL.
 - **Discovery and monitoring** — Browse the shared catalog, search with SQLite
   FTS5, discover recent additions and Bestseller 60 suggestions, and monitor
-  supported authors or series.
+  supported authors or series. After finishing a volume, open the next one or
+  follow the series when its next volume is unknown.
 - **Kobo integration** — Per-device tokens, library sync, reading progress,
   durable shelf intent, verified EPUB-to-KEPUB conversion, and a Windows Kobo
-  patcher with a short-lived pairing flow.
+  patcher that verifies changes before activating the pairing. Preview
+  [smart shelves as Kobo collections](docs/kobo.md#smart-shelves-and-kobo-collections)
+  and check each book's delivery status.
 - **Multi-user authentication** — Local accounts, OIDC, trusted reverse-proxy
   authentication, and optional Calibre-Web user database synchronization.
 - **Browser reading and offline access** — Read supported ebooks in the browser,
-  save books for offline reading, and sync reading progress when back online.
+  search inside an EPUB, revisit earlier positions and sync offline progress
+  when back online.
 - **PWA and notifications** — Installable web app, update prompts, and per-user
   web-push rules.
 - **Operations built in** — Versioned database migrations, integrity checks,
   encrypted backups, staged restore, health/readiness endpoints, metrics,
-  structured redacted logging, and administrative audit views.
+  structured redacted logging, [EPUB inspection and a manual import inbox](docs/platform-features.md#review-files-and-imports).
 - **Hardened processing** — Entitlement checks, CSRF/origin protection, SSRF
   controls, path confinement, archive limits, idempotent jobs, and secret
   redaction are enforced server-side.

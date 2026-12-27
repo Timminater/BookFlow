@@ -21,6 +21,8 @@ vi.mock('../contexts/LanguageContext', () => ({
     t: (key: string) =>
       ({
         'dashboard.requestBook': 'Boek',
+        'requests.outage': 'Zoeken onderbroken',
+        'requests.partial': 'Gedeeltelijk gezocht',
         'dashboard.requestStatus.available': 'Beschikbaar',
         'dashboard.requestStatus.processing': 'In behandeling',
         'dashboard.requestStatus.rejected': 'Afgewezen',
@@ -50,6 +52,22 @@ const request = (overrides: Partial<V1UserRequest> = {}): V1UserRequest => ({
 });
 
 describe('RequestCard', () => {
+  it.each([
+    ['sources_unavailable', 'Zoeken onderbroken'],
+    ['partial_source_failure', 'Gedeeltelijk gezocht'],
+  ])('reports %s in the accessible request label', (code, label) => {
+    const html = renderToStaticMarkup(
+      <RequestCard
+        request={request({
+          status: 'approved',
+          delivery_state: 'waiting_for_release',
+          search_error: code,
+        })}
+      />,
+    );
+    expect(html).toContain(`aria-label="Een titel: ${label}"`);
+  });
+
   it('renders the cover, title, author, status and accessible label', () => {
     const html = renderToStaticMarkup(<RequestCard request={request()} />);
 

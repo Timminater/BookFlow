@@ -2,13 +2,15 @@ import { useCallback, useState, type ReactNode } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 
 import { ManualEpubUpload } from '../components/ManualEpubUpload';
+import { ModalDialog } from '../components/shared/ModalDialog';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useDependencyEffect } from '../hooks/useMountEffect';
 import type { TranslationKey } from '../i18n/translations';
+import { KoboDeliveryStatus, useKoboDelivery } from '../library/KoboDeliveryStatus';
 import { downloadBookFile, fetchBookFile } from '../reader/fileActions';
 import { canReadInBrowser } from '../reader/formatCapabilities';
 import { addLibraryBook, removeLibraryBook } from '../services/api';
-import { v1Api, type V1CatalogDeletionPlan } from '../services/v1Api';
+import { requestV1, v1Api, type V1CatalogDeletionPlan } from '../services/v1Api';
 import type { V1BookDetail, V1CatalogBookDetail, V1ReleaseProfile, V1Request } from '../types/v1';
 import { withBasePath } from '../utils/basePath';
 import { createIdempotencyKey } from '../utils/idempotencyKey';
@@ -69,12 +71,12 @@ const formatDate = (value: string | null | undefined, language: 'en' | 'nl') => 
   }).format(date);
 };
 
-const formatRequestError = (caught: unknown, fallback: string): string => {
+const formatRequestError = (caught: unknown, fallback: string, timeout: string): string => {
   if (
     caught instanceof DOMException &&
     (caught.name === 'TimeoutError' || caught.name === 'AbortError')
   ) {
-    return 'The server did not respond in time. Please try again.';
+    return timeout;
   }
   return caught instanceof Error ? caught.message : fallback;
 };
@@ -109,6 +111,7 @@ export const CatalogBookPage = ({
   const [catalogDeletionPlan, setCatalogDeletionPlan] = useState<V1CatalogDeletionPlan | null>(
     null,
   );
+  const [catalogDeletionError, setCatalogDeletionError] = useState<string | null>(null);
   const [catalogDeletionConfirmation, setCatalogDeletionConfirmation] = useState('');
   const [catalogCleanupOperationId, setCatalogCleanupOperationId] = useState<string | null>(null);
   const [requestDialogOpen, setRequestDialogOpen] = useState(false);
@@ -118,13 +121,19 @@ export const CatalogBookPage = ({
   const [reportField, setReportField] = useState('title');
   const [reportNote, setReportNote] = useState('');
   const [fileAction, setFileAction] = useState<string | null>(null);
+  const [reason, setReason] = useState('');
   const [incorrectFileId, setIncorrectFileId] = useState<number | null>(null);
   const [updatingKobo, setUpdatingKobo] = useState(false);
+  const koboDelivery = useKoboDelivery(
+    koboEnabled && detail?.personal_status?.kobo_state === 'active',
+  );
+  const [bookError, setBookError] = useState(false);
 
   const load = useCallback(async () => {
     if (invalidTrendingContext) return;
     setDetail(null);
     setLibraryBook(null);
+    setBookError(false);
     setMessage(null);
     setIncorrectFileId(null);
     const reference = resolveCatalogBookReference(rawBookId, rawIsbn);
@@ -137,10 +146,15 @@ export const CatalogBookPage = ({
         reference.kind === 'isbn'
           ? await v1Api.catalogBookByIsbn(reference.value)
           : await v1Api.catalogBook(reference.value);
-      setDetail(nextDetail);
       if (nextDetail.in_library || nextDetail.entitled) {
-        setLibraryBook(await v1Api.book(nextDetail.book.id).catch(() => null));
+        setLibraryBook(
+          await v1Api.book(nextDetail.book.id).catch(() => {
+            setBookError(true);
+            return null;
+          }),
+        );
       }
+      setDetail(nextDetail);
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : t('common.loadFailed'));
     }
@@ -221,9 +235,8 @@ export const CatalogBookPage = ({
   const koboFile = libraryBook?.files[0];
   const koboActive =
     libraryBook?.kobo?.desired_state === 'active' || personal.kobo_state === 'active';
-  const readerPath = readableFile ? `/library/${book.id}/read/${readableFile.id}` : '/library';
-  let openLabel = t('catalogDetail.openPersonal');
-  if (readableFile) openLabel = t('catalogDetail.readNow');
+
+  let openLabel = t('catalogDetail.readNow');
   if (progress !== null) openLabel = t('catalogDetail.continueReading');
   const downloadFile = (file: NonNullable<typeof libraryBook>['files'][number]) => {
     setFileAction(`download-${file.id}`);
@@ -239,6 +252,24 @@ export const CatalogBookPage = ({
   const reportIncorrectFile = (fileId: number) => {
     setFileAction('report');
     setMessage(null);
+    if (reason !== 'wrong') {
+      void requestV1('/library/books/' + book.id + '/files/' + fileId + '/report-incorrect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      })
+        .then(() => {
+          setIncorrectFileId(null);
+          setMessage(
+            language === 'nl'
+              ? 'Melding naar de beheerder gestuurd. Het bestand blijft beschikbaar.'
+              : 'Reported to the administrator. The file stays available.',
+          );
+        })
+        .catch(() => setMessage(t('catalogDetail.reportFailed')))
+        .finally(() => setFileAction(null));
+      return;
+    }
     void v1Api
       .reportIncorrectFile(book.id, fileId)
       .then(async (result) => {
@@ -256,150 +287,253 @@ export const CatalogBookPage = ({
       })
       .finally(() => setFileAction(null));
   };
+  const requestAction =
+    requestBlocked && detail.request ? (
+      <Link
+        className="rounded-lg bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white"
+        to={`/requests?requestId=${detail.request.id}`}
+      >
+        {t('catalogDetail.viewRequest')}
+      </Link>
+    ) : (
+      <button
+        type="button"
+        disabled={requesting || requestBlocked}
+        className="rounded-lg bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-950/30 transition hover:bg-violet-500 disabled:opacity-50"
+        onClick={() => {
+          void v1Api
+            .releaseProfiles()
+            .then((result) => {
+              const active = result.items.filter((profile) => profile.is_active);
+              setProfiles(active);
+              setProfileId(
+                active.find((profile) => profile.is_default)?.id ?? active[0]?.id ?? null,
+              );
+              setRequestError(null);
+              setRequestDialogOpen(true);
+            })
+            .catch((caught: unknown) =>
+              setMessage(
+                caught instanceof Error ? caught.message : t('catalogDetail.requestFailed'),
+              ),
+            );
+        }}
+      >
+        {t(detail.in_library ? 'catalogDetail.requestFile' : 'catalogDetail.requestBook')}
+      </button>
+    );
   let action: ReactNode;
   if (primaryAction === 'open-library') {
-    action = (
-      <>
+    let fileActionButton = requestAction;
+    if (bookError)
+      fileActionButton = (
+        <button type="button" className="underline" onClick={() => void load()}>
+          {t('common.retry')}
+        </button>
+      );
+    else if (readableFile)
+      fileActionButton = (
         <Link
-          to={readerPath}
+          to={`/library/${book.id}/read/${readableFile.id}`}
           className="rounded-lg bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-950/30 transition hover:bg-violet-500"
         >
           {openLabel}
         </Link>
-        {detail.in_library &&
-          (confirmRemoval ? (
-            <span className="flex items-center gap-2 rounded-lg border border-amber-200/35 px-3 py-1.5 text-sm text-amber-100">
-              {t('catalogDetail.removeLibraryConfirm')}
-              <button
-                type="button"
-                disabled={removing}
-                className="font-semibold underline disabled:opacity-50"
-                onClick={() => {
-                  setRemoving(true);
-                  void removeLibraryBook(book.id)
-                    .then(() => {
-                      void navigate('/library');
-                    })
-                    .catch((caught: unknown) =>
-                      setMessage(caught instanceof Error ? caught.message : t('common.loadFailed')),
-                    )
-                    .finally(() => setRemoving(false));
-                }}
-              >
-                {removing ? t('catalogDetail.removing') : t('catalogDetail.confirm')}
-              </button>
-              <button
-                type="button"
-                disabled={removing}
-                className="underline"
-                onClick={() => setConfirmRemoval(false)}
-              >
-                {t('common.cancel')}
-              </button>
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="rounded-lg border border-white/25 px-4 py-2.5 text-sm font-semibold text-white"
-              onClick={() => setConfirmRemoval(true)}
-            >
-              {t('catalogDetail.removeFromLibrary')}
-            </button>
-          ))}
-        {isAdmin &&
-          context === 'catalog' &&
-          (confirmCatalogDeletion ? (
-            <span className="flex items-center gap-2 rounded-lg border border-red-300/45 bg-red-950/30 px-3 py-1.5 text-sm text-red-100">
-              <span>
-                Verwijder “{book.title}” en alle {libraryBook?.files.length ?? 0} catalogusbestanden
-                voor alle gebruikers?
-              </span>
-              {catalogDeletionPlan && (
-                <small>
-                  #{catalogDeletionPlan.canonical_book_id}; {catalogDeletionPlan.files.length}{' '}
-                  files; IDs: {catalogDeletionPlan.equivalent_book_ids.join(', ')}; memberships{' '}
-                  {catalogDeletionPlan.counts.memberships}, entitlements{' '}
-                  {catalogDeletionPlan.counts.entitlements}, progress{' '}
-                  {catalogDeletionPlan.counts.reading_progress}, requests{' '}
-                  {catalogDeletionPlan.counts.requests}.
-                </small>
+      );
+    else if (koboFile)
+      fileActionButton = (
+        <button
+          type="button"
+          className="rounded-lg bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white"
+          disabled={fileAction !== null}
+          onClick={() => downloadFile(koboFile)}
+        >
+          {t('bookDetail.download')} {koboFile.file_format.toUpperCase()}
+        </button>
+      );
+    action = (
+      <>
+        {fileActionButton}
+        {detail.in_library && (
+          <button
+            type="button"
+            className="rounded-lg border border-white/25 px-4 py-2.5 text-sm font-semibold text-white"
+            onClick={() => {
+              setCatalogDeletionError(null);
+              setConfirmRemoval(true);
+            }}
+          >
+            {t('catalogDetail.removeFromLibrary')}
+          </button>
+        )}
+        {isAdmin && context === 'catalog' && (
+          <button
+            type="button"
+            className="rounded-lg border border-red-300/45 px-4 py-2.5 text-sm font-semibold text-red-200"
+            onClick={() => {
+              if (catalogDeletionBusy) return;
+              setCatalogDeletionError(null);
+              setCatalogDeletionBusy(true);
+              void v1Api
+                .catalogDeletionPlan(book.id)
+                .then((result) => {
+                  setCatalogDeletionToken(result.plan_token);
+                  setCatalogDeletionPlan(result.plan);
+                  setCatalogDeletionConfirmation('');
+                  setConfirmCatalogDeletion(true);
+                })
+                .catch((caught: unknown) =>
+                  setMessage(caught instanceof Error ? caught.message : t('common.loadFailed')),
+                )
+                .finally(() => setCatalogDeletionBusy(false));
+            }}
+          >
+            {t('catalogDetail.deleteCatalog')}
+          </button>
+        )}
+        {confirmRemoval && (
+          <ModalDialog
+            labelledBy="remove-heading"
+            busy={removing}
+            onDismiss={() => setConfirmRemoval(false)}
+          >
+            <div className="space-y-4 p-5 text-sm">
+              <h2 className="text-base font-semibold wrap-anywhere" id="remove-heading">
+                {t('catalogDetail.removeLibraryConfirm')}
+              </h2>
+              <p className="wrap-anywhere">{book.title}</p>
+              {catalogDeletionError && <p role="alert">{catalogDeletionError}</p>}
+              <div className="grid gap-2 sm:grid-cols-2">
+                {' '}
+                <button
+                  type="button"
+                  disabled={removing}
+                  className="rounded-md bg-red-700 px-3 py-2 font-semibold text-white disabled:opacity-50"
+                  onClick={() => {
+                    setRemoving(true);
+                    void removeLibraryBook(book.id)
+                      .then(() => {
+                        void navigate('/library');
+                      })
+                      .catch((caught: unknown) =>
+                        setCatalogDeletionError(
+                          caught instanceof Error ? caught.message : t('common.loadFailed'),
+                        ),
+                      )
+                      .finally(() => setRemoving(false));
+                  }}
+                >
+                  {removing ? t('catalogDetail.removing') : t('catalogDetail.confirm')}
+                </button>
+                <button
+                  type="button"
+                  disabled={removing}
+                  className="rounded-md border border-(--border-muted) px-3 py-2"
+                  onClick={() => setConfirmRemoval(false)}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          </ModalDialog>
+        )}
+        {confirmCatalogDeletion && catalogDeletionPlan && (
+          <ModalDialog
+            labelledBy="delete-heading"
+            busy={catalogDeletionBusy}
+            onDismiss={() => setConfirmCatalogDeletion(false)}
+          >
+            <div className="space-y-4 p-5 text-sm wrap-anywhere">
+              <h2 className="text-lg font-semibold" id="delete-heading">
+                {t('catalogDetail.deleteImpact', { title: catalogDeletionPlan.book.title })}
+              </h2>
+              <dl className="grid grid-cols-[1fr_auto] gap-1">
+                <dt>{t('catalogDetail.impactFiles')}</dt>
+                <dd>{catalogDeletionPlan.files.length}</dd>
+                <dt>{t('catalogDetail.impactMembers')}</dt>
+                <dd>{catalogDeletionPlan.counts.memberships}</dd>
+                <dt>{t('catalogDetail.impactRights')}</dt>
+                <dd>{catalogDeletionPlan.counts.entitlements}</dd>
+                <dt>{t('catalogDetail.impactProgress')}</dt>
+                <dd>{catalogDeletionPlan.counts.reading_progress}</dd>
+                <dt>{t('catalogDetail.impactRequests')}</dt>
+                <dd>{catalogDeletionPlan.counts.requests}</dd>
+              </dl>
+              <details>
+                <summary className="cursor-pointer">{t('catalogDetail.impactDetails')}</summary>
+                {catalogDeletionPlan.equivalent_book_ids.join(', ')}
+              </details>
+              {catalogDeletionPlan.counts.active_processes +
+                catalogDeletionPlan.counts.active_downloads >
+              0 ? (
+                <p role="alert">{t('catalogDetail.impactBusy')}</p>
+              ) : (
+                <label className="block">
+                  {t('catalogDetail.deleteCatalogTyped')}
+                  <input
+                    value={catalogDeletionConfirmation}
+                    autoComplete="off"
+                    onChange={(event) => setCatalogDeletionConfirmation(event.target.value)}
+                    className="mt-1 w-full min-w-0 rounded border border-(--border-muted) bg-transparent px-2 py-2"
+                  />
+                </label>
               )}
-              <input
-                value={catalogDeletionConfirmation}
-                onChange={(event) => setCatalogDeletionConfirmation(event.target.value)}
-                placeholder={t('catalogDetail.deleteCatalogTyped')}
-                className="rounded border border-red-300/45 bg-transparent px-2 py-1 text-sm"
-              />
-              <button
-                type="button"
-                disabled={
-                  catalogDeletionBusy ||
-                  catalogDeletionConfirmation !== (catalogDeletionPlan?.book.title ?? book.title) ||
-                  !catalogDeletionToken ||
-                  !catalogDeletionPlan ||
-                  catalogDeletionPlan.counts.active_processes +
-                    catalogDeletionPlan.counts.active_downloads >
-                    0
-                }
-                className="font-semibold underline disabled:opacity-50"
-                onClick={() => {
-                  setCatalogDeletionBusy(true);
-                  void v1Api
-                    .deleteCatalogBook(
-                      catalogDeletionPlan?.canonical_book_id ?? book.id,
-                      catalogDeletionToken ?? '',
-                    )
-                    .then((result) => {
-                      if (result.cleanup.pending > 0 && result.operation_id) {
-                        setCatalogCleanupOperationId(result.operation_id);
-                        setMessage(t('catalogDetail.cleanupPending'));
-                      } else {
-                        void navigate('/catalog');
-                      }
-                      setConfirmCatalogDeletion(false);
-                    })
-                    .catch((caught: unknown) =>
-                      setMessage(caught instanceof Error ? caught.message : t('common.loadFailed')),
-                    )
-                    .finally(() => setCatalogDeletionBusy(false));
-                }}
-              >
-                {catalogDeletionBusy
-                  ? t('catalogDetail.removing')
-                  : t('catalogDetail.deleteCatalogConfirm')}
-              </button>
-              <button
-                type="button"
-                disabled={catalogDeletionBusy}
-                className="underline"
-                onClick={() => setConfirmCatalogDeletion(false)}
-              >
-                {t('common.cancel')}
-              </button>
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="rounded-lg border border-red-300/45 px-4 py-2.5 text-sm font-semibold text-red-200"
-              onClick={() => {
-                setCatalogDeletionBusy(true);
-                void v1Api
-                  .catalogDeletionPlan(book.id)
-                  .then((result) => {
-                    setCatalogDeletionToken(result.plan_token);
-                    setCatalogDeletionPlan(result.plan);
-                    setCatalogDeletionConfirmation('');
-                    setConfirmCatalogDeletion(true);
-                  })
-                  .catch((caught: unknown) =>
-                    setMessage(caught instanceof Error ? caught.message : t('common.loadFailed')),
-                  )
-                  .finally(() => setCatalogDeletionBusy(false));
-              }}
-            >
-              {t('catalogDetail.deleteCatalog')}
-            </button>
-          ))}
+              {catalogDeletionError && <p role="alert">{catalogDeletionError}</p>}
+              <div className="grid gap-2">
+                {' '}
+                <button
+                  type="button"
+                  disabled={
+                    catalogDeletionBusy ||
+                    catalogDeletionConfirmation !==
+                      (catalogDeletionPlan?.book.title ?? book.title) ||
+                    !catalogDeletionToken ||
+                    !catalogDeletionPlan ||
+                    catalogDeletionPlan.counts.active_processes +
+                      catalogDeletionPlan.counts.active_downloads >
+                      0
+                  }
+                  className="rounded-md bg-red-700 px-3 py-2 font-semibold text-white disabled:opacity-50"
+                  onClick={() => {
+                    setCatalogDeletionBusy(true);
+                    void v1Api
+                      .deleteCatalogBook(
+                        catalogDeletionPlan?.canonical_book_id ?? book.id,
+                        catalogDeletionToken ?? '',
+                      )
+                      .then((result) => {
+                        if (result.cleanup.pending > 0 && result.operation_id) {
+                          setCatalogCleanupOperationId(result.operation_id);
+                          setMessage(t('catalogDetail.cleanupPending'));
+                        } else {
+                          void navigate('/catalog');
+                        }
+                        setConfirmCatalogDeletion(false);
+                      })
+                      .catch((caught: unknown) =>
+                        setCatalogDeletionError(
+                          caught instanceof Error ? caught.message : t('common.loadFailed'),
+                        ),
+                      )
+                      .finally(() => setCatalogDeletionBusy(false));
+                  }}
+                >
+                  {catalogDeletionBusy
+                    ? t('catalogDetail.removing')
+                    : t('catalogDetail.deleteCatalogConfirm')}
+                </button>
+                <button
+                  type="button"
+                  disabled={catalogDeletionBusy}
+                  className="rounded-md border border-(--border-muted) px-3 py-2"
+                  onClick={() => setConfirmCatalogDeletion(false)}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          </ModalDialog>
+        )}
         {isAdmin && catalogCleanupOperationId && (
           <span className="flex items-center gap-2 rounded-lg border border-amber-300/45 bg-amber-950/30 px-3 py-1.5 text-sm text-amber-100">
             <span>{t('catalogDetail.cleanupPending')}</span>
@@ -455,33 +589,7 @@ export const CatalogBookPage = ({
       </button>
     );
   } else {
-    action = (
-      <button
-        type="button"
-        disabled={requesting || requestBlocked}
-        className="rounded-lg bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-950/30 transition hover:bg-violet-500 disabled:opacity-50"
-        onClick={() => {
-          void v1Api
-            .releaseProfiles()
-            .then((result) => {
-              const active = result.items.filter((profile) => profile.is_active);
-              setProfiles(active);
-              setProfileId(
-                active.find((profile) => profile.is_default)?.id ?? active[0]?.id ?? null,
-              );
-              setRequestError(null);
-              setRequestDialogOpen(true);
-            })
-            .catch((caught: unknown) =>
-              setMessage(
-                caught instanceof Error ? caught.message : t('catalogDetail.requestFailed'),
-              ),
-            );
-        }}
-      >
-        {requestBlocked && requestLabel ? requestLabel : t('catalogDetail.requestBook')}
-      </button>
-    );
+    action = requestAction;
   }
 
   let koboActionLabel = t('bookDetail.addToKobo');
@@ -491,37 +599,54 @@ export const CatalogBookPage = ({
   const koboAction =
     koboEnabled && detail.in_library ? (
       <>
-        <button
-          type="button"
-          disabled={updatingKobo || (!koboActive && !koboFile)}
-          className="rounded-lg border border-white/25 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
-          onClick={() => {
-            if (!koboActive && !koboFile) return;
-            setUpdatingKobo(true);
-            setMessage(null);
-            const mutation =
-              koboActive || !koboFile
-                ? v1Api.removeKoboBook(book.id)
-                : v1Api.addKoboBook(book.id, koboFile.id, koboFile.file_format.toLowerCase());
-            void mutation
-              .then(async () => {
-                if (koboActive && context === 'kobo') {
-                  void navigate('/kobo');
-                  return;
-                }
-                await load();
-                setMessage(
-                  koboActive ? t('bookDetail.removedFromKobo') : t('bookDetail.addedToKobo'),
-                );
-              })
-              .catch((caught: unknown) =>
-                setMessage(caught instanceof Error ? caught.message : t('common.loadFailed')),
-              )
-              .finally(() => setUpdatingKobo(false));
-          }}
-        >
-          {koboActionLabel}
-        </button>
+        {koboActive && libraryBook?.kobo?.source === 'smart_shelf' ? (
+          <Link
+            to="/library"
+            className="rounded-lg border border-white/25 px-4 py-2.5 text-sm font-semibold text-white"
+          >
+            {t('delivery.manageShelf')}
+          </Link>
+        ) : (
+          <button
+            type="button"
+            disabled={updatingKobo || (!koboActive && !koboFile)}
+            className="rounded-lg border border-white/25 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+            onClick={() => {
+              if (!koboActive && !koboFile) return;
+              setUpdatingKobo(true);
+              setMessage(null);
+              const mutation =
+                koboActive || !koboFile
+                  ? v1Api.removeKoboBook(book.id)
+                  : v1Api.addKoboBook(book.id, koboFile.id, koboFile.file_format.toLowerCase());
+              void mutation
+                .then(async () => {
+                  if (koboActive) {
+                    const current = await v1Api.koboDelivery();
+                    if (current.books.some((entry) => entry.book_id === book.id)) {
+                      await load();
+                      setMessage(t('delivery.shelf'));
+                      return;
+                    }
+                  }
+                  if (koboActive && context === 'kobo') {
+                    void navigate('/kobo');
+                    return;
+                  }
+                  await load();
+                  setMessage(
+                    koboActive ? t('bookDetail.removedFromKobo') : t('bookDetail.addedToKobo'),
+                  );
+                })
+                .catch((caught: unknown) =>
+                  setMessage(caught instanceof Error ? caught.message : t('common.loadFailed')),
+                )
+                .finally(() => setUpdatingKobo(false));
+            }}
+          >
+            {koboActionLabel}
+          </button>
+        )}
         {!koboActive && !koboFile && (
           <span className="text-sm text-slate-300">{t('catalogDetail.addKoboNoFile')}</span>
         )}
@@ -582,7 +707,7 @@ export const CatalogBookPage = ({
             <p className="mt-5 text-xs font-semibold tracking-[0.2em] text-violet-300 uppercase">
               {t('catalogDetail.shared')}
             </p>
-            <h1 className="mt-2 text-3xl leading-tight font-bold tracking-tight sm:text-4xl lg:text-5xl">
+            <h1 className="mt-2 text-3xl leading-tight font-bold tracking-tight wrap-anywhere sm:text-4xl lg:text-5xl">
               {book.title}
             </h1>
             {book.subtitle && <p className="mt-2 text-lg text-slate-300">{book.subtitle}</p>}
@@ -631,14 +756,13 @@ export const CatalogBookPage = ({
         </div>
       </section>
       {addDialogOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="add-library-heading"
+        <ModalDialog
+          labelledBy="add-library-heading"
+          busy={adding}
+          onDismiss={() => setAddDialogOpen(false)}
         >
           <form
-            className="w-full max-w-md rounded-xl bg-(--bg) p-5 shadow-2xl"
+            className="w-full min-w-0 p-5 wrap-anywhere"
             onSubmit={(event) => {
               event.preventDefault();
               const metadataProvider = book.metadata_provider;
@@ -707,7 +831,7 @@ export const CatalogBookPage = ({
                 {addDialogError}
               </p>
             )}
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 disabled={adding}
@@ -725,17 +849,16 @@ export const CatalogBookPage = ({
               </button>
             </div>
           </form>
-        </div>
+        </ModalDialog>
       )}
       {requestDialogOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="request-book-heading"
+        <ModalDialog
+          labelledBy="request-book-heading"
+          busy={requesting}
+          onDismiss={() => setRequestDialogOpen(false)}
         >
           <form
-            className="w-full max-w-md rounded-xl bg-(--bg) p-5 shadow-2xl"
+            className="w-full min-w-0 p-5 wrap-anywhere"
             onSubmit={(event) => {
               event.preventDefault();
               if (!profileId) return;
@@ -747,29 +870,32 @@ export const CatalogBookPage = ({
                     book_id: book.id,
                     profile_id: profileId,
                     content_type: 'ebook',
-                    add_to_kobo_when_available: addToKobo,
+                    add_to_kobo_when_available: koboEnabled && addToKobo,
                   },
                   createIdempotencyKey(),
                 )
                 .then(() => {
                   setRequestDialogOpen(false);
-                  setMessage(t('catalogDetail.requestCreated'));
-                  return load();
+                  return load().then(() => setMessage(t('catalogDetail.requestCreated')));
                 })
                 .catch((caught: unknown) =>
-                  setRequestError(formatRequestError(caught, t('catalogDetail.requestFailed'))),
+                  setRequestError(
+                    formatRequestError(
+                      caught,
+                      t('catalogDetail.requestFailed'),
+                      t('requestList.timeout'),
+                    ),
+                  ),
                 )
                 .finally(() => setRequesting(false));
             }}
           >
             <h2 id="request-book-heading" className="text-lg font-semibold">
-              Request {book.title}
+              {t('catalogDetail.requestTitle', { title: book.title })}
             </h2>
-            <p className="mt-2 text-sm opacity-65">
-              Choose the release profile used to find this book.
-            </p>
+            <p className="mt-2 text-sm opacity-65">{t('catalogDetail.requestProfileHelp')}</p>
             <label className="mt-4 block text-sm font-medium">
-              Release profile
+              {t('catalogDetail.requestProfile')}
               <select
                 className="mt-1 w-full rounded-md border border-(--border-muted) bg-transparent px-3 py-2"
                 value={profileId ?? ''}
@@ -779,15 +905,13 @@ export const CatalogBookPage = ({
                 {profiles.map((profile) => (
                   <option key={profile.id} value={profile.id}>
                     {profile.name}
-                    {profile.is_default ? ' (default)' : ''}
+                    {profile.is_default ? ` (${t('catalogDetail.requestDefault')})` : ''}
                   </option>
                 ))}
               </select>
             </label>
             {profiles.length === 0 && (
-              <p className="mt-3 text-sm text-red-600">
-                No active release profiles are available. Ask an administrator to create one.
-              </p>
+              <p className="mt-3 text-sm text-red-600">{t('catalogDetail.requestMissing')}</p>
             )}
             {requestError && (
               <p
@@ -797,32 +921,34 @@ export const CatalogBookPage = ({
                 {requestError}
               </p>
             )}
-            <label className="mt-4 flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={addToKobo}
-                onChange={(event) => setAddToKobo(event.target.checked)}
-              />{' '}
-              Add to Kobo Sync when available
-            </label>
-            <div className="mt-5 flex justify-end gap-2">
+            {koboEnabled && (
+              <label className="mt-4 flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={addToKobo}
+                  onChange={(event) => setAddToKobo(event.target.checked)}
+                />{' '}
+                {t('catalogDetail.requestKobo')}
+              </label>
+            )}
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 className="rounded border border-(--border-muted) px-3 py-2 text-sm"
                 onClick={() => setRequestDialogOpen(false)}
               >
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 type="submit"
                 disabled={requesting || !profileId}
                 className="rounded bg-violet-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
               >
-                {requesting ? 'Requesting…' : 'Request book'}
+                {t(requesting ? 'catalogDetail.requestBusy' : 'catalogDetail.requestBook')}
               </button>
             </div>
           </form>
-        </div>
+        </ModalDialog>
       )}
 
       <div className="mt-8 grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_22rem]">
@@ -878,23 +1004,65 @@ export const CatalogBookPage = ({
                           type="button"
                           disabled={fileAction !== null}
                           className="rounded-md border border-(--border-muted) px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                          onClick={() => setIncorrectFileId(file.id)}
+                          onClick={() => {
+                            setReason('');
+                            setIncorrectFileId(file.id);
+                          }}
                         >
-                          {t('catalogDetail.reportIncorrectFile')}
+                          {language === 'nl' ? 'Probleem melden' : 'Report a problem'}
                         </button>
                       )}
                     </div>
                     {detail.in_library && incorrectFileId === file.id && (
                       <div className="mt-3 space-y-2">
-                        <p className="text-sm">{t('catalogDetail.replaceIncorrectFileConfirm')}</p>
+                        <label className="grid gap-2 text-sm">
+                          {language === 'nl' ? 'Wat is er aan de hand?' : 'What happened?'}
+                          <select
+                            className="min-w-0 rounded-lg border border-(--border-muted) bg-(--bg-soft) px-2 py-2"
+                            value={reason}
+                            onChange={(event) => setReason(event.target.value)}
+                            disabled={fileAction !== null}
+                          >
+                            <option value="">
+                              {language === 'nl' ? 'Kies een reden' : 'Choose a reason'}
+                            </option>
+                            <option value="open">
+                              {language === 'nl' ? 'Bestand opent niet' : 'File will not open'}
+                            </option>
+                            <option value="kobo">
+                              {language === 'nl' ? 'Alleen een probleem op Kobo' : 'Only on Kobo'}
+                            </option>
+                            <option value="metadata">
+                              {language === 'nl' ? 'Onjuiste boekgegevens' : 'Incorrect metadata'}
+                            </option>
+                            <option value="wrong">
+                              {language === 'nl'
+                                ? 'Verkeerd boek of verkeerde uitgave'
+                                : 'Wrong book or edition'}
+                            </option>
+                          </select>
+                        </label>
+                        {reason === 'wrong' ? (
+                          <p className="text-sm">
+                            {t('catalogDetail.replaceIncorrectFileConfirm')}
+                          </p>
+                        ) : (
+                          <p className="text-sm">
+                            {language === 'nl'
+                              ? 'Een melding voor beheer verandert het boek voor niemand.'
+                              : 'An administrator report leaves the file unchanged.'}
+                          </p>
+                        )}
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
-                            disabled={fileAction !== null}
+                            disabled={fileAction !== null || !reason}
                             className="rounded-md bg-rose-700 px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                             onClick={() => reportIncorrectFile(file.id)}
                           >
-                            {t('catalogDetail.replaceIncorrectFile')}
+                            {reason === 'wrong'
+                              ? t('catalogDetail.replaceIncorrectFile')
+                              : t('catalogDetail.reportToAdmin')}
                           </button>
                           <button
                             type="button"
@@ -925,12 +1093,14 @@ export const CatalogBookPage = ({
                   style={{ width: `${progress}%` }}
                 />
               </div>
-              <Link
-                to={readerPath}
-                className="mt-4 inline-flex text-sm font-semibold text-violet-600 hover:text-violet-500 dark:text-violet-300"
-              >
-                {t('catalogDetail.continueReading')} →
-              </Link>
+              {readableFile && (
+                <Link
+                  to={`/library/${book.id}/read/${readableFile.id}`}
+                  className="mt-4 inline-flex text-sm font-semibold text-violet-600 hover:text-violet-500 dark:text-violet-300"
+                >
+                  {t('catalogDetail.continueReading')} →
+                </Link>
+              )}
             </div>
           )}
 
@@ -980,7 +1150,14 @@ export const CatalogBookPage = ({
               <dd className="text-right font-medium">
                 {personal.file_count > 0 ? (
                   <>
-                    <span>{t('catalogDetail.fileCount', { count: personal.file_count })}</span>
+                    <span>
+                      {t(
+                        personal.file_count === 1
+                          ? 'catalogDetail.oneFile'
+                          : 'catalogDetail.fileCount',
+                        { count: personal.file_count },
+                      )}
+                    </span>
                     <span className="mt-1 block text-xs opacity-60">
                       {personal.available_formats.map((format) => format.toUpperCase()).join(' · ')}
                     </span>
@@ -992,7 +1169,13 @@ export const CatalogBookPage = ({
             </div>
             <div className="flex items-start justify-between gap-4 py-3">
               <dt className="opacity-60">{t('catalogDetail.kobo')}</dt>
-              <dd className="text-right font-medium">{koboLabel}</dd>
+              <dd className="min-w-0 text-right font-medium">
+                {koboActive && koboEnabled ? (
+                  <KoboDeliveryStatus {...koboDelivery} bookId={book.id} />
+                ) : (
+                  koboLabel
+                )}
+              </dd>
             </div>
           </dl>
         </aside>

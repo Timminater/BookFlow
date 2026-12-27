@@ -10,6 +10,7 @@ import json
 import secrets
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -127,7 +128,7 @@ class KoboPairingService:
             hmac.new(self._secret, encoded.encode("ascii"), hashlib.sha256).digest()
         )
         nonce_hash = hashlib.sha256(nonce.encode("ascii")).hexdigest()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO kobo_pairing_codes
@@ -171,7 +172,7 @@ class KoboPairingService:
         # Hash the submitted representation before parsing it so malformed and
         # valid codes receive the exact same per-code/IP brute-force budget.
         identity_hash = hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             if self._consume_claim_rate_limit(
                 conn, code_identity_hash=identity_hash, source_ip=normalized_ip
             ):
@@ -181,7 +182,7 @@ class KoboPairingService:
         session = secrets.token_urlsafe(32)
         session_hash = hashlib.sha256(session.encode("ascii")).hexdigest()
         expires = _utcnow() + self._lifetime
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cursor = conn.execute(
                 """
                 UPDATE kobo_pairing_codes
@@ -262,9 +263,13 @@ class KoboPairingService:
         )
         return blocked_until is not None
 
-    def complete(self, *, session: str, device_label: str | None) -> dict[str, Any]:
-        session_hash = hashlib.sha256(session.encode("ascii")).hexdigest()
-        with self._lock, self._connect() as conn:
+    def complete(
+        self, *, session: str, device_label: str | None, reserve: bool = False
+    ) -> dict[str, Any]:
+        """Claim once. Old clients can only perform an initial, unpaired setup."""
+        session_hash = hashlib.sha256(session.encode()).hexdigest()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT id, user_id, origin FROM kobo_pairing_codes
@@ -275,47 +280,105 @@ class KoboPairingService:
             ).fetchone()
             if row is None:
                 raise PairingError("Pairing session expired or invalid")
-            issued = self._token_service.issue_token(
-                user_id=int(row["user_id"]), device_label=device_label
+            previous = conn.execute(
+                "SELECT id FROM kobo_tokens WHERE user_id=? AND revoked_at IS NULL",
+                (row["user_id"],),
+            ).fetchone()
+            if previous is not None and not reserve:
+                raise PairingError("Use the updated BookFlow patcher to replace an active pairing")
+            issued = self._token_service.stage_token(
+                conn, user_id=int(row["user_id"]), device_label=device_label
             )
-            cursor = conn.execute(
+            conn.execute(
                 """
                 UPDATE kobo_pairing_codes SET consumed_at = ?, token_id = ?
                 WHERE id = ? AND consumed_at IS NULL
                 """,
                 (_iso(_utcnow()), issued.token_id, str(row["id"])),
             )
-            if cursor.rowcount != 1:
-                self._token_service.revoke_token(
-                    user_id=int(row["user_id"]), token_id=issued.token_id
+            if reserve:
+                conn.execute(
+                    "INSERT INTO kobo_pair_reservations(token_id,previous_id) VALUES (?,?)",
+                    (issued.token_id, previous["id"] if previous else None),
                 )
-                raise PairingError("Pairing session was already completed")
-            # Completing the explicitly confirmed wizard is opt-in to sync,
-            # including for an account that has never opened Kobo settings.
-            conn.execute(
-                """INSERT INTO user_kobo_settings(user_id, enabled) VALUES (?, 1)
-                   ON CONFLICT(user_id) DO UPDATE SET enabled=1""",
-                (int(row["user_id"]),),
-            )
+            else:
+                self._activate(conn, row["user_id"], issued.token_id)
         return {
             "token_id": issued.token_id,
             "api_endpoint": f"{str(row['origin'])}/api/kobo/{issued.token}",
             "protocol_version": self.PROTOCOL_VERSION,
             "shown_once": True,
+            "pending": reserve,
         }
 
-    def revoke_session(self, *, session: str) -> bool:
-        session_hash = hashlib.sha256(session.encode("ascii")).hexdigest()
-        with self._lock, self._connect() as conn:
+    @staticmethod
+    def _activate(conn: sqlite3.Connection, user_id: int, token_id: int) -> None:
+        conn.execute(
+            "UPDATE kobo_tokens SET revoked_at=NULL WHERE user_id=? AND id=?",
+            (user_id, token_id),
+        )
+        conn.execute(
+            """INSERT INTO user_kobo_settings(user_id, enabled) VALUES (?, 1)
+               ON CONFLICT(user_id) DO UPDATE SET enabled=1""",
+            (user_id,),
+        )
+
+    def confirm(self, *, session: str, endpoint: str) -> None:
+        """Swap only the expected prior credential. A lost response can be replayed safely."""
+        session_hash = hashlib.sha256(session.encode()).hexdigest()
+        now = _iso(_utcnow())
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT user_id, token_id FROM kobo_pairing_codes WHERE session_hash = ?",
+                """SELECT p.origin,p.user_id,p.token_id,p.session_expires_at,r.previous_id,
+                          r.confirmed_at,t.token_hash,t.revoked_at
+                   FROM kobo_pairing_codes p JOIN kobo_pair_reservations r USING(token_id)
+                   JOIN kobo_tokens t ON t.id=p.token_id AND t.user_id=p.user_id
+                   WHERE p.session_hash=?""",
                 (session_hash,),
             ).fetchone()
-            if row is None:
+            if row is None or row["session_expires_at"] <= now:
+                raise PairingError("Pairing reservation expired or invalid")
+            prefix = f"{row['origin']}/api/kobo/"
+            if not endpoint.startswith(prefix) or not self._token_service.matches_token(
+                endpoint[len(prefix) :], row["token_hash"]
+            ):
+                raise PairingError("Kobo configuration was not verified")
+            if row["confirmed_at"] is not None:
+                if row["revoked_at"] is not None:
+                    raise PairingError("Pairing is no longer active")
+                return
+            current = conn.execute(
+                "SELECT id FROM kobo_tokens WHERE user_id=? AND revoked_at IS NULL",
+                (row["user_id"],),
+            ).fetchone()
+            if (current["id"] if current else None) != row["previous_id"]:
+                raise PairingError("Pairing changed during configuration")
+            conn.execute(
+                "UPDATE kobo_tokens SET revoked_at=? WHERE user_id=? AND id=?",
+                (now, row["user_id"], row["previous_id"]),
+            )
+            self._activate(conn, row["user_id"], row["token_id"])
+            conn.execute(
+                "UPDATE kobo_pair_reservations SET confirmed_at=? WHERE token_id=?",
+                (now, row["token_id"]),
+            )
+
+    def revoke_session(self, *, session: str) -> bool:
+        session_hash = hashlib.sha256(session.encode()).hexdigest()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT user_id,token_id,confirmed_at FROM kobo_pairing_codes
+                   LEFT JOIN kobo_pair_reservations USING(token_id) WHERE session_hash=?""",
+                (session_hash,),
+            ).fetchone()
+            if row is None or row["confirmed_at"] is not None:
                 return False
             if row["token_id"] is not None:
-                self._token_service.revoke_token(
-                    user_id=int(row["user_id"]), token_id=int(row["token_id"])
+                conn.execute(
+                    "UPDATE kobo_tokens SET revoked_at=? WHERE user_id=? AND id=? AND revoked_at IS NULL",
+                    (_iso(_utcnow()), row["user_id"], row["token_id"]),
                 )
             conn.execute(
                 """

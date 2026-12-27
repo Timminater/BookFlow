@@ -95,3 +95,60 @@ describe('BrowserReader action failures', () => {
     expect(await screen.findByText('Swiped section could not be displayed')).toBeTruthy();
   });
 });
+
+const selectHit = async () => {
+  fireEvent.click(await screen.findByRole('button', { name: 'Search book' }));
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'test' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  fireEvent.click(await screen.findByText('test'));
+};
+
+it('opens and previews search results without changing progress until explicitly accepted', async () => {
+  const { adapter } = mockAdapter();
+  let current = { value: 'epubcfi(/6/2)', progression: 0.1 };
+  let publish: (locator: typeof current) => void = vi.fn();
+  const progress = vi.fn();
+  adapter.getLocator = () => current;
+  adapter.subscribe = (callback) => {
+    publish = callback;
+    return () => undefined;
+  };
+  adapter.goTo = (value) => {
+    current = { value, progression: value === 'epubcfi(/6/2)' ? 0.1 : 0.7 };
+    publish(current);
+  };
+  adapter.search = async (_query, _signal, hits) => {
+    hits([
+      {
+        section: 'Chapter 8',
+        cfi: 'epubcfi(/6/20)',
+        excerpt: { pre: 'one ', match: 'test', post: ' result' },
+      },
+    ]);
+    return false;
+  };
+  render(
+    <LanguageProvider>
+      <BrowserReader
+        file={file}
+        initialLocator={current}
+        adapterFactory={async () => adapter}
+        onBack={vi.fn()}
+        onDownload={vi.fn()}
+        onProgressChange={progress}
+      />
+    </LanguageProvider>,
+  );
+  await selectHit();
+  await waitFor(() => expect(current.progression).toBe(0.7));
+  expect(progress).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Return to my place' }));
+  await waitFor(() => expect(current.progression).toBe(0.1));
+  expect(progress).not.toHaveBeenCalled();
+  await selectHit();
+  const accept = screen.getByRole('button', { name: 'Continue here' });
+  await waitFor(() => expect(accept).toHaveProperty('disabled', false));
+  fireEvent.click(accept);
+  expect(progress).toHaveBeenCalledOnce();
+  expect(progress).toHaveBeenCalledWith(current);
+});

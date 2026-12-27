@@ -24,7 +24,10 @@ const visibleCfiContains = (point: string, visible: string): boolean => {
   }
 };
 
-const locatorMatches = (requested: ReaderLocator, current: ReaderLocator | null): boolean => {
+export const locatorMatches = (
+  requested: ReaderLocator,
+  current: ReaderLocator | null,
+): boolean => {
   if (!current) return false;
   const requestedFraction = fractionFromLocator(requested.value);
   if (requestedFraction !== null) {
@@ -78,6 +81,7 @@ export interface ReaderAdapterInitializationOptions {
   preferences: ReaderPreferences;
   isDisposed: () => boolean;
   onLocator: (locator: ReaderLocator) => void;
+  onOpenLocator?: (locator: ReaderLocator) => void;
 }
 
 /** Run the one-time open sequence before subscribing to reader progress. */
@@ -89,6 +93,7 @@ export const initializeReaderAdapter = async ({
   preferences,
   isDisposed,
   onLocator,
+  onOpenLocator = onLocator,
 }: ReaderAdapterInitializationOptions): Promise<(() => void) | null> => {
   await adapter.open(container, file);
   if (isDisposed()) return null;
@@ -100,14 +105,29 @@ export const initializeReaderAdapter = async ({
   // Publishing the page range on open would sync its first sentence back to
   // the Kobo. Keep the saved point until the reader actually changes pages.
   if (current && initialLocator && visibleCfiContains(initialLocator.value, current.value)) {
-    onLocator({ ...current, value: initialLocator.value, progression: initialLocator.progression });
+    onOpenLocator({
+      ...current,
+      value: initialLocator.value,
+      progression: initialLocator.progression,
+    });
     let onOpeningPage = true;
     return adapter.subscribe((next) => {
       if (onOpeningPage && next.value === current.value) return;
+      if (
+        onOpeningPage &&
+        next.presentationOnly &&
+        visibleCfiContains(initialLocator.value, next.value)
+      )
+        return;
       onOpeningPage = false;
       onLocator(next);
     });
   }
-  if (current) onLocator(current);
-  return adapter.subscribe(onLocator);
+  if (current) onOpenLocator(current);
+  let previous = current;
+  return adapter.subscribe((next) => {
+    if (previous?.value === next.value && previous.progression === next.progression) return;
+    previous = next;
+    onLocator(next);
+  });
 };

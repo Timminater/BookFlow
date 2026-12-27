@@ -60,6 +60,7 @@ function App() {
     libraryCapability,
     authMode,
     username,
+    readerAccount: accountId,
     displayName,
     oidcButtonLabel,
     hideLocalAuth,
@@ -100,12 +101,13 @@ function App() {
         getSelfSettings().catch(() => null),
       ]);
       setConfig(nextConfig);
-      setLanguage(personalSettings?.preferred_language ?? nextConfig.default_ui_language ?? 'en');
+      const preferredLanguage =
+        personalSettings?.preferred_language ?? nextConfig.default_ui_language ?? 'en';
+      setLanguage(preferredLanguage);
       if (nextConfig.settings_enabled && !nextConfig.onboarding_complete) {
         setOnboardingOpen(true);
       }
-      const accountId = username ?? (authRequired ? null : 'local');
-      if (accountId) {
+      if (accountId && (username || !authRequired)) {
         await saveOfflinePwaBootstrap({
           profile: {
             accountId,
@@ -114,7 +116,7 @@ function App() {
             isAdmin,
             libraryCapability,
           },
-          config: nextConfig,
+          config: { ...nextConfig, default_ui_language: preferredLanguage },
         });
       }
     } catch (error) {
@@ -122,7 +124,16 @@ function App() {
       const cached = await readOfflinePwaBootstrap().catch(() => null);
       if (cached) setConfig(cached.config);
     }
-  }, [authRequired, displayName, isAdmin, isOnline, libraryCapability, setLanguage, username]);
+  }, [
+    accountId,
+    authRequired,
+    displayName,
+    isAdmin,
+    isOnline,
+    libraryCapability,
+    setLanguage,
+    username,
+  ]);
 
   useDependencyEffect(() => {
     if (!isAuthenticated) return;
@@ -189,6 +200,8 @@ function App() {
       <button
         type="button"
         className="fixed top-4 left-4 z-45 rounded-full bg-(--bg) p-2 shadow-sm lg:hidden"
+        aria-expanded={libraryNavigationOpen}
+        aria-controls="library-navigation"
         onClick={() => setLibraryNavigationOpen(true)}
         aria-label={t('nav.open')}
       >
@@ -231,7 +244,7 @@ function App() {
             />
             <Route
               path="/library/:bookId/read/:fileId"
-              element={<ReaderPage accountId={username ?? 'local'} />}
+              element={<ReaderPage accountId={accountId} />}
             />
             <Route path="/kobo" element={<LibraryPage koboEnabled={koboEnabled} koboOnly />} />
             <Route
@@ -245,7 +258,7 @@ function App() {
                 />
               }
             />
-            <Route path="/catalog" element={<CatalogPage />} />
+            <Route path="/catalog" element={<CatalogPage isAdmin={isAdmin} />} />
             <Route path="/catalog/authors" element={<CatalogEntitiesPage kind="authors" />} />
             <Route path="/catalog/series" element={<CatalogEntitiesPage kind="series" />} />
             <Route
@@ -404,9 +417,8 @@ function App() {
       <PwaControls />
     </>
   );
-  const accountId = username ?? 'local';
   const app = (
-    <OfflineReadingProvider accountId={accountId}>
+    <OfflineReadingProvider key={accountId} accountId={accountId}>
       {isOnline ? (
         onlineApp
       ) : (

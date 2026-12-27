@@ -106,6 +106,40 @@ afterEach(() => {
 });
 
 describe('InteractiveSearchModal', () => {
+  it('distinguishes no sources from no results and stops polling', async () => {
+    mockApi('failed');
+    vi.mocked(v1Api.requestSearchRun).mockResolvedValue({
+      search_run: run('failed', {
+        source_count: 0,
+        errors_json: '{"configuration":"no_enabled_sources"}',
+      }),
+    });
+    renderModal('nl');
+    expect(await screen.findByText(/geen actieve zoekbron/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open broninstellingen' }).getAttribute('href')).toBe(
+      '/admin/settings?tab=download_sources',
+    );
+    expect(screen.queryByText(/Geen treffers/)).toBeNull();
+    expect(v1Api.requestSearchRun).toHaveBeenCalledOnce();
+  });
+
+  it('keeps working results visible alongside source-specific failure and metadata provenance', async () => {
+    mockApi('partial', [
+      candidate(1, { normalized_json: '{"format_source":"title","language_source":"field"}' }),
+    ]);
+    vi.mocked(v1Api.requestSearchRun).mockResolvedValue({
+      search_run: run('partial', {
+        errors_json: '{"direct_download":"SearchEndpointMissingError"}',
+      }),
+    });
+    renderModal('nl');
+    expect(await screen.findByText(/HTTP 404/)).toBeTruthy();
+    expect(screen.getByText('Release 1')).toBeTruthy();
+    expect(screen.getByText('Formaat · Afgeleid uit titel')).toBeTruthy();
+    expect(screen.getByText('Taal · Opgegeven door indexer')).toBeTruthy();
+    expect(screen.getByText('Grootte · Onbekend')).toBeTruthy();
+  });
+
   it.each([
     ['queued', 'Queued'],
     ['partial', 'Partially completed'],

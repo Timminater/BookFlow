@@ -83,7 +83,9 @@ export const CatalogEntitiesPage = ({ kind }: { kind: 'authors' | 'series' }) =>
             <Link to={`/catalog?${filterKey}=${item.id}`} className="min-w-0 flex-1">
               <span className="font-medium">{item.name}</span>
               <span className="ml-3 text-sm opacity-60">
-                {t('catalog.entityBooks', { count: item.book_count })}
+                {t(item.book_count === 1 ? 'catalog.entityBook' : 'catalog.entityBooks', {
+                  count: item.book_count,
+                })}
               </span>
             </Link>
             <Link

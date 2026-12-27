@@ -39,6 +39,19 @@ import type {
 } from '../types/v1';
 import { getApiBase } from '../utils/basePath';
 
+export interface KoboDelivery {
+  enabled: boolean;
+  paired: boolean;
+  device_label: string | null;
+  books: Array<{
+    book_id: number;
+    file_id: number;
+    updated_at: string;
+    status: 'selected' | 'offered' | 'requested' | 'skipped';
+    reason: 'invalid_epub' | 'file_unavailable' | 'unsupported_format' | null;
+  }>;
+}
+
 export interface V1CatalogDeletionPlan {
   canonical_book_id: number;
   equivalent_book_ids: number[];
@@ -88,7 +101,10 @@ export class V1ApiError extends Error {
   readonly code: string;
   readonly correlationId: string;
 
-  constructor(payload: V1ErrorEnvelope['error']) {
+  constructor(
+    payload: V1ErrorEnvelope['error'],
+    readonly status?: number,
+  ) {
     super(payload.message);
     this.name = 'V1ApiError';
     this.code = payload.code;
@@ -145,7 +161,7 @@ export const submitIssueReport = async (
   return body;
 };
 
-const requestV1 = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
+export const requestV1 = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
@@ -157,10 +173,11 @@ const requestV1 = async <T>(path: string, init: RequestInit = {}): Promise<T> =>
     ...init,
     headers,
   });
-  const body: unknown = await response.json();
   if (!response.ok) {
-    throw new V1ApiError(parseError(body));
+    const error: unknown = await response.json().catch(() => null);
+    throw new V1ApiError(parseError(error), response.status);
   }
+  const body: unknown = await response.json();
   // Fetch cannot validate an OpenAPI response at runtime; endpoint-specific
   // TypeScript types form the checked boundary for successful JSON payloads.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -289,6 +306,7 @@ export const v1Api = {
     reset = false,
     reader?: {
       fileId: number;
+      accountId?: string;
       locator: unknown;
       clientUpdatedAt: string;
       completed: boolean;
@@ -302,6 +320,7 @@ export const v1Api = {
           ? {
               progression: progress,
               file_id: reader.fileId,
+              reader_account: reader.accountId,
               locator: reader.locator,
               client_updated_at: reader.clientUpdatedAt,
               completed: reader.completed,
@@ -441,6 +460,7 @@ export const v1Api = {
       format?: string;
       sort?: 'recent' | 'title' | 'author' | 'year';
       shelf?: 'kobo';
+      reading?: string;
       offset?: number;
       limit?: number;
     } = {},
@@ -455,6 +475,7 @@ export const v1Api = {
     }
     if (options.format) query.set('format', options.format);
     if (options.sort && options.sort !== 'recent') query.set('sort', options.sort);
+    if (options.reading) query.set('reading', options.reading);
     if (options.shelf) query.set('shelf', options.shelf);
     return requestV1(`/library/books?${query.toString()}`);
   },
@@ -620,6 +641,9 @@ export const v1Api = {
   }> => requestV1(`/admin/candidates/${candidateId}/retry`, { method: 'POST' }),
   blockCandidate: (candidateId: number): Promise<{ blocked: boolean }> =>
     requestV1(`/admin/candidates/${candidateId}/block`, { method: 'POST' }),
+  koboDelivery: (): Promise<KoboDelivery> => requestV1('/users/me/kobo-delivery'),
+  retryKoboBook: (bookId: number): Promise<{ revision: number; book_id: number }> =>
+    requestV1(`/users/me/kobo-books/${bookId}/retry`, { method: 'POST' }),
   koboSettings: (): Promise<V1KoboSettings> => requestV1('/users/me/kobo-settings'),
   setKoboEnabled: (enabled: boolean): Promise<{ enabled: boolean }> =>
     requestV1('/users/me/kobo-settings', {

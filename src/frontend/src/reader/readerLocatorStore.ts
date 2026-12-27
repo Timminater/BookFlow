@@ -1,11 +1,17 @@
+import { getBasePath } from '../utils/basePath';
 import type { ReaderLocator } from './types';
 
-const locatorKey = (bookId: number, fileId: number): string =>
-  `bookflow-reader-locator-v1:${bookId}:${fileId}`;
+// Legacy v1 keys have no owner. Never assign them to the next person to log in.
+const locatorKey = (accountId: string, bookId: number, fileId: number): string =>
+  `bookflow-reader-locator-v2:${JSON.stringify([getBasePath(), accountId, bookId, fileId])}`;
 
-export const loadReaderLocator = (bookId: number, fileId: number): ReaderLocator | null => {
+export const loadReaderLocator = (
+  accountId: string,
+  bookId: number,
+  fileId: number,
+): ReaderLocator | null => {
   try {
-    const raw = window.localStorage.getItem(locatorKey(bookId, fileId));
+    const raw = window.localStorage.getItem(locatorKey(accountId, bookId, fileId));
     if (!raw) return null;
     const value: unknown = JSON.parse(raw);
     if (
@@ -30,10 +36,15 @@ export const loadReaderLocator = (bookId: number, fileId: number): ReaderLocator
   }
 };
 
-export const saveReaderLocator = (bookId: number, fileId: number, locator: ReaderLocator): void => {
+export const saveReaderLocator = (
+  accountId: string,
+  bookId: number,
+  fileId: number,
+  locator: ReaderLocator,
+): void => {
   try {
     window.localStorage.setItem(
-      locatorKey(bookId, fileId),
+      locatorKey(accountId, bookId, fileId),
       JSON.stringify({ ...locator, updatedAt: locator.updatedAt ?? new Date().toISOString() }),
     );
   } catch {

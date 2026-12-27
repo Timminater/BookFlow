@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 import { CheckboxField, SelectField, TextField } from '../components/settings/fields';
 import { KoboSettingsPanel } from '../components/settings/KoboSettingsPanel';
@@ -68,6 +69,10 @@ export const SelfSettingsPage = ({
   const [themeValue, setThemeValue] = useState(getStoredThemePreference());
   const [koboEnabled, setKoboEnabled] = useState(false);
   const [activeTab, setActiveTab] = useState<'account' | 'notifications' | 'kobo'>('account');
+  const [searchParams] = useSearchParams();
+  useMountEffect(() => {
+    if (searchParams.get('tab') === 'kobo') setActiveTab('kobo');
+  });
   const handleKoboEnabledChange = useCallback(
     (enabled: boolean) => {
       setKoboEnabled(enabled);

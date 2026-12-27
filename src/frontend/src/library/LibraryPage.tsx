@@ -1,11 +1,14 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router-dom';
 
 import { useLanguage } from '../contexts/LanguageContext';
 import { useDependencyEffect } from '../hooks/useMountEffect';
+import { requestStatusLabel } from '../pages/requestsPresentation';
 import { v1Api } from '../services/v1Api';
 import type { V1Book } from '../types/v1';
 import { withBasePath } from '../utils/basePath';
+import { useKoboDelivery, KoboDeliveryStatus } from './KoboDeliveryStatus';
+import { SmartShelves } from './SmartShelves';
 
 type FileFilter = 'all' | 'with-files' | 'needs-files';
 type LibrarySort = 'recent' | 'title' | 'author' | 'year';
@@ -62,12 +65,12 @@ const BookStatus = ({ book, koboEnabled }: { book: V1Book; koboEnabled: boolean 
     <div className="mt-2 flex flex-wrap gap-1 text-[10px] opacity-70">
       {book.request_status && (
         <span>
-          {t('common.request')}: {book.request_status}
+          {t('common.request')}: {requestStatusLabel(book.request_status, t)}
         </span>
       )}
       {book.request_process_status && (
         <span>
-          {t('common.requestProcess')}: {book.request_process_status}
+          {t('common.requestProcess')}: {requestStatusLabel(book.request_process_status, t)}
         </span>
       )}
       {koboEnabled && book.kobo_state === 'active' && <span>Kobo</span>}
@@ -83,6 +86,16 @@ export const LibraryPage = ({
   koboOnly?: boolean;
 }) => {
   const [params] = useSearchParams();
+  const { t } = useLanguage();
+  if (koboOnly && !koboEnabled)
+    return (
+      <section className="bookflow-panel rounded-2xl p-6 text-center">
+        <h1 className="font-semibold">{t('delivery.disabled')}</h1>
+        <Link to="/settings?tab=kobo" className="mt-4 inline-block underline">
+          {t('delivery.settings')}
+        </Link>
+      </section>
+    );
   if (!koboOnly && params.get('shelf') === 'kobo') {
     return <Navigate to="/kobo" replace />;
   }
@@ -107,33 +120,42 @@ const LibraryPageContent = ({
   const fileStateParam = params.get('file_state');
   const filter: FileFilter = isFileFilter(fileStateParam) ? fileStateParam : 'all';
   const format = params.get('format') ?? '';
+  const reading = koboOnly ? '' : (params.get('reading') ?? '');
   const sortParam = params.get('sort');
   const sort: LibrarySort = isLibrarySort(sortParam) ? sortParam : 'recent';
   const view: LibraryView = params.get('view') === 'list' ? 'list' : 'grid';
   const koboShelf = koboEnabled && koboOnly;
+  const koboDelivery = useKoboDelivery(koboShelf);
+  const lastSearch = useRef(0);
+  const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
+  const hasFilters = Boolean(reading || q || format || filter !== 'all');
   const pageSize = 30;
   const offset = Math.max(0, Number(params.get('offset') ?? '0') || 0);
   const load = useCallback(async () => {
+    const search = ++lastSearch.current;
     setLoading(true);
     setError(null);
     try {
       const response = await v1Api.library({
         q,
         file_state: filter,
+        reading,
         format,
         sort,
         shelf: koboShelf ? 'kobo' : undefined,
         offset,
         limit: pageSize,
       });
+      if (search !== lastSearch.current) return;
       setBooks(response.items);
       setTotal(response.total ?? response.items.length);
     } catch (caught) {
+      if (search !== lastSearch.current) return;
       setError(caught instanceof Error ? caught.message : t('common.loadFailed'));
     } finally {
-      setLoading(false);
+      if (search === lastSearch.current) setLoading(false);
     }
-  }, [filter, format, koboShelf, offset, q, sort, t]);
+  }, [reading, filter, format, koboShelf, offset, q, sort, t]);
 
   useDependencyEffect(() => {
     void load();
@@ -157,7 +179,22 @@ const LibraryPageContent = ({
     );
   const firstResult = total ? offset + 1 : 0;
   const lastResult = Math.min(offset + books.length, total);
-  const hasFilters = Boolean(q || format || filter !== 'all');
+  useDependencyEffect(() => {
+    if (!hasFilters) return undefined;
+    let current = true;
+    setLibraryTotal(null);
+    void v1Api
+      .library({ limit: 1, shelf: koboShelf ? 'kobo' : undefined })
+      .then((page) => {
+        if (current) setLibraryTotal(page.total ?? null);
+      })
+      .catch(() => {
+        if (current) setLibraryTotal(null);
+      });
+    return () => {
+      current = false;
+    };
+  }, [hasFilters, koboShelf]);
 
   return (
     <section className="pb-16">
@@ -170,28 +207,35 @@ const LibraryPageContent = ({
             {koboShelf ? t('library.koboTitle') : t('library.title')}
           </h1>
           <p className="mt-2 text-sm opacity-65">
-            {t('library.summary', {
-              count: total,
-              works: total === 1 ? t('library.work') : t('library.works'),
-            })}
+            {hasFilters && libraryTotal !== null
+              ? t('library.matches', { count: total, total: libraryTotal })
+              : t('library.summary', {
+                  count: total,
+                  works: total === 1 ? t('library.work') : t('library.works'),
+                })}
           </p>
         </div>
       </div>
 
       <form
-        className="bookflow-panel mb-6 grid gap-3 rounded-2xl p-3 sm:grid-cols-[1fr_auto_auto_auto]"
+        className="bookflow-panel mb-6 grid gap-3 rounded-2xl p-3 md:grid-cols-3 xl:grid-cols-[1fr_auto_auto_auto]"
         onSubmit={(event) => {
           event.preventDefault();
           update({ q: searchDraft });
         }}
       >
-        <input
-          aria-label={t('library.search')}
-          value={searchDraft}
-          onChange={(event) => setSearchDraft(event.target.value)}
-          placeholder={t('library.search')}
-          className="min-w-0 rounded-md border border-(--border-muted) bg-transparent px-3 py-2 text-sm"
-        />
+        <div className="flex min-w-0 gap-2 md:col-span-3 xl:col-span-1">
+          <input
+            aria-label={t('library.search')}
+            value={searchDraft}
+            onChange={(event) => setSearchDraft(event.target.value)}
+            placeholder={t('library.search')}
+            className="min-w-0 flex-1 rounded-md border border-(--border-muted) bg-transparent px-3 py-2 text-sm"
+          />
+          <button type="submit" className="rounded-md bg-violet-700 px-3 py-2 text-sm text-white">
+            {t('library.searchAction')}
+          </button>
+        </div>
         <select
           value={filter}
           onChange={(event) => update({ file_state: event.target.value })}
@@ -226,12 +270,32 @@ const LibraryPageContent = ({
           <option value="year">{t('library.sortYear')}</option>
         </select>
       </form>
+      {!koboOnly && (
+        <SmartShelves
+          filters={{ q: searchDraft, format, sort, reading, file_state: filter }}
+          koboEnabled={koboEnabled}
+          apply={update}
+          refresh={() => void load()}
+        />
+      )}
 
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3 text-sm">
         {!loading && !error && (
           <p className="opacity-65">
             {t('library.pageResults', { from: firstResult, to: lastResult, total })}
           </p>
+        )}
+        {hasFilters && (
+          <button
+            type="button"
+            className="rounded-md border border-(--border-muted) px-3 py-1.5"
+            onClick={() => {
+              setSearchDraft('');
+              update({ q: '', file_state: '', format: '', reading: '' });
+            }}
+          >
+            {t('library.clear')}
+          </button>
         )}
         <div className="flex rounded-md border border-(--border-muted) p-0.5 text-xs">
           <button
@@ -253,6 +317,14 @@ const LibraryPageContent = ({
         </div>
       </div>
 
+      {koboShelf && koboDelivery.delivery && !koboDelivery.delivery.paired && (
+        <p className="mb-6 text-sm">
+          {t('delivery.unpaired')}{' '}
+          <Link className="underline" to="/settings?tab=kobo">
+            {t('delivery.link')}
+          </Link>
+        </p>
+      )}
       {loading && <LibrarySkeleton />}
       {error && (
         <div className="bookflow-panel rounded-2xl p-6 text-center">
@@ -269,11 +341,18 @@ const LibraryPageContent = ({
       {!loading && !error && !books.length && (
         <div className="bookflow-panel rounded-2xl p-8 text-center">
           <h2 className="font-semibold text-(--text)">
-            {hasFilters ? t('library.noMatch') : t('library.empty')}
+            {hasFilters ? t('library.noMatch') : t(koboShelf ? 'delivery.none' : 'library.empty')}
           </h2>
-          <p className="mt-2 text-sm opacity-65">
-            {hasFilters ? t('library.noMatchHelp') : t('library.emptyHelp')}
-          </p>
+          {(hasFilters || !koboShelf) && (
+            <p className="mt-2 text-sm opacity-65">
+              {hasFilters ? t('library.noMatchHelp') : t('library.emptyHelp')}
+            </p>
+          )}
+          {!hasFilters && (
+            <Link className="mt-4 inline-block underline" to={koboShelf ? '/library' : '/catalog'}>
+              {t(koboShelf ? 'delivery.choose' : 'nav.catalog')}
+            </Link>
+          )}
         </div>
       )}
       {!loading && !error && books.length > 0 && (
@@ -285,7 +364,10 @@ const LibraryPageContent = ({
           }
         >
           {books.map((book) => (
-            <article key={book.id} className={view === 'grid' ? 'group min-w-0' : 'flex gap-4 p-4'}>
+            <article
+              key={book.id}
+              className={view === 'grid' ? 'group min-w-0' : 'flex flex-wrap gap-4 p-4'}
+            >
               <Link
                 to={koboOnly ? `/kobo/${book.id}` : `/library/${book.id}`}
                 className={view === 'grid' ? 'block' : 'contents'}
@@ -311,9 +393,14 @@ const LibraryPageContent = ({
                   )}
                 </div>
               </Link>
-              <div className={view === 'grid' ? 'mt-2' : 'self-end'}>
+              <div className={view === 'grid' ? 'mt-2' : 'w-full sm:w-40 sm:self-end'}>
                 <FormatBadges formats={book.formats} />
-                <BookStatus book={book} koboEnabled={koboEnabled} />
+                <BookStatus book={book} koboEnabled={koboEnabled && !koboShelf} />
+                {koboShelf && (
+                  <div className="mt-2 text-xs">
+                    <KoboDeliveryStatus {...koboDelivery} bookId={book.id} compact />
+                  </div>
+                )}
               </div>
             </article>
           ))}

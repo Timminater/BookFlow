@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 
 import { BackupRetentionForm } from '../components/settings/BackupRetentionForm';
+import { ModalDialog } from '../components/shared/ModalDialog';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useDependencyEffect } from '../hooks/useMountEffect';
 import { v1Api } from '../services/v1Api';
@@ -11,8 +12,10 @@ import type {
   V1MetadataReport,
   V1MetadataRevision,
 } from '../types/v1';
+import { BookHealth, StorageOverview } from './BookHealth';
+import { requestStatusLabel } from './requestsPresentation';
 
-const size = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+const size = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 const metadataValue = (value: unknown) => {
   if (value === null || value === undefined) return '—';
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
@@ -61,7 +64,11 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
   const [history, setHistory] = useState<Record<number, V1MetadataRevision[]>>({});
   const [historyBookIdInput, setHistoryBookIdInput] = useState('');
   const [historyBookId, setHistoryBookId] = useState<number | null>(null);
-  const [pendingRestore, setPendingRestore] = useState<string | null>(null);
+  const [backupAction, setBackupAction] = useState<{ backup: V1Backup; restore: boolean } | null>(
+    null,
+  );
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupError, setBackupError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [maintenance, setMaintenance] = useState<V1MaintenanceStatus | null>(null);
   const load = useCallback(async () => {
@@ -120,7 +127,8 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
           </h1>
         </div>
       )}
-      {message && <p className="mb-4 text-sm text-red-600">{message}</p>}
+      {message && <p className="mb-4 text-sm text-red-800 dark:text-red-200">{message}</p>}
+      <BookHealth />
       {maintenance && (
         <section className="mb-6 rounded-xl border border-(--border-muted) p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -158,7 +166,8 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
             <ol className="mt-2 space-y-1">
               {maintenance.migrations.map((migration) => (
                 <li key={migration.version}>
-                  v{migration.version} · {migration.name} · {migration.status}
+                  v{migration.version} · {migration.name} ·{' '}
+                  {requestStatusLabel(migration.status, t)}
                   {migration.error_message ? ` · ${migration.error_message}` : ''}
                 </li>
               ))}
@@ -295,7 +304,7 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
       </section>
 
       <section className="mt-6 rounded-xl border border-(--border-muted) p-5">
-        <div className="flex items-baseline justify-between gap-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-3">
           <div>
             <h2 className="font-semibold">{t('admin.reportsTitle')}</h2>
             <p className="mt-1 text-sm opacity-65">{t('admin.reportsHelp')}</p>
@@ -321,7 +330,17 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
                       {new Date(report.created_at).toLocaleString()}
                     </p>
                   </div>
-                  <span className="text-sm opacity-65">{report.status}</span>
+                  <span className="text-sm opacity-65">
+                    {t(
+                      (
+                        {
+                          open: 'admin.reportOpen',
+                          accepted: 'admin.reportAccepted',
+                          rejected: 'catalogDetail.request.rejected',
+                        } as const
+                      )[report.status],
+                    )}
+                  </span>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <div className="grid w-full gap-2 sm:grid-cols-2">
@@ -481,7 +500,8 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
                 </div>
                 {previews[report.id]?.changes.map((change) => (
                   <p key={change.field} className="mt-2 rounded bg-(--bg-soft) px-3 py-2 text-xs">
-                    {change.field}: {metadataValue(change.before)} → {metadataValue(change.after)}
+                    {metadataFieldLabel(change.field)} · {metadataValue(change.before)} →{' '}
+                    {metadataValue(change.after)}
                   </p>
                 ))}
               </article>
@@ -513,6 +533,7 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
             {t('admin.createBackup')}
           </button>
         </div>
+        <StorageOverview revision={backups.map((b) => b.id + (b.verified_at ?? '')).join(',')} />
         <BackupRetentionForm />
         <div className="mt-4 divide-y divide-(--border-muted)">
           {backups.length ? (
@@ -538,26 +559,13 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
                   </a>
                   <button
                     type="button"
-                    className="rounded border border-amber-500/40 px-3 py-1.5 text-sm text-amber-700"
+                    className="rounded border border-amber-500/40 px-3 py-1.5 text-sm text-amber-900 dark:text-amber-200"
                     onClick={() => {
-                      if (pendingRestore !== backup.id) {
-                        setPendingRestore(backup.id);
-                        return;
-                      }
-                      void v1Api
-                        .stageRestore(backup.id)
-                        .then(() => {
-                          setPendingRestore(null);
-                          setMessage(t('admin.restoreStaged'));
-                        })
-                        .catch((caught: unknown) =>
-                          setMessage(
-                            caught instanceof Error ? caught.message : t('admin.restoreFailed'),
-                          ),
-                        );
+                      setBackupError(null);
+                      setBackupAction({ backup, restore: true });
                     }}
                   >
-                    {pendingRestore === backup.id ? t('admin.confirmRestore') : t('admin.restore')}
+                    {t('admin.restore')}
                   </button>
                   <button
                     type="button"
@@ -577,17 +585,11 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
                   </button>
                   <button
                     type="button"
-                    className="rounded px-3 py-1.5 text-sm text-rose-700"
-                    onClick={() =>
-                      void v1Api
-                        .deleteBackup(backup.id)
-                        .then(load)
-                        .catch((caught: unknown) =>
-                          setMessage(
-                            caught instanceof Error ? caught.message : t('admin.backupFailed'),
-                          ),
-                        )
-                    }
+                    className="rounded px-3 py-1.5 text-sm text-rose-800 dark:text-rose-200"
+                    onClick={() => {
+                      setBackupError(null);
+                      setBackupAction({ backup, restore: false });
+                    }}
                   >
                     {t('common.delete')}
                   </button>
@@ -599,6 +601,62 @@ export const AdminOperationsPage = ({ embedded = false }: AdminOperationsPagePro
           )}
         </div>
       </section>
+      {backupAction && (
+        <ModalDialog
+          labelledBy="confirm-backup"
+          busy={backupBusy}
+          onDismiss={() => setBackupAction(null)}
+        >
+          <div className="space-y-4 p-5 text-sm wrap-anywhere">
+            <h2 className="text-lg font-semibold" id="confirm-backup">
+              {t(backupAction.restore ? 'admin.backupRestoreConfirm' : 'admin.backupDeleteConfirm')}
+            </h2>
+            <p>
+              {new Date(backupAction.backup.created_at).toLocaleString()} ·{' '}
+              {size(backupAction.backup.size_bytes)}
+            </p>
+            {backupAction.restore && <p>{t('admin.backupRestoreHelp')}</p>}
+            {backupError && <p role="alert">{backupError}</p>}
+            <div className="grid gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                className="rounded-md border border-(--border-muted) px-3 py-2"
+                disabled={backupBusy}
+                onClick={() => setBackupAction(null)}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="rounded-md bg-red-700 px-3 py-2 font-semibold text-white disabled:opacity-50"
+                disabled={backupBusy}
+                onClick={() => {
+                  const { backup, restore } = backupAction;
+                  setBackupBusy(true);
+                  setBackupError(null);
+                  const mutation = restore
+                    ? v1Api.stageRestore(backup.id)
+                    : v1Api.deleteBackup(backup.id);
+                  void mutation
+                    .then(() => {
+                      setBackupAction(null);
+                      if (restore) setMessage(t('admin.restoreStaged'));
+                      else void load();
+                    })
+                    .catch((cause: unknown) =>
+                      setBackupError(
+                        cause instanceof Error ? cause.message : t('admin.backupFailed'),
+                      ),
+                    )
+                    .finally(() => setBackupBusy(false));
+                }}
+              >
+                {t(backupAction.restore ? 'admin.confirmRestore' : 'common.delete')}
+              </button>
+            </div>
+          </div>
+        </ModalDialog>
+      )}
     </section>
   );
 };

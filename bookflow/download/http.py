@@ -217,6 +217,14 @@ def _try_rotation(
     return None
 
 
+class MissingPageError(Exception):
+    """A missing endpoint, without potentially sensitive request parameters."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
 def html_get_page(
     url: str,
     retry: int | None = None,
@@ -227,6 +235,7 @@ def html_get_page(
     use_bypasser: bool = False,
     allow_bypasser_fallback: bool = True,
     include_response_url: bool = False,
+    raise_on_missing: bool = False,
     success_delay: float = 1.0,
     session: requests.Session | None = None,
 ) -> str | tuple[str, str]:
@@ -243,6 +252,7 @@ def html_get_page(
         use_bypasser: Whether to start with the bypasser instead of direct HTTP.
         include_response_url: If True, return `(html, final_url)` to expose the
             resolved response URL after redirects.
+        raise_on_missing: Preserve 404/410 for callers checking a search endpoint.
         success_delay: Optional delay (seconds) after successful fetch.
         session: Optional requests session to reuse across attempts.
 
@@ -430,6 +440,13 @@ def html_get_page(
                     continue
                 logger.warning("403 error, giving up: %s", current_url)
                 return _result("", current_url)
+
+            if (
+                raise_on_missing
+                and status is not None
+                and status in (_HTTP_STATUS_NOT_FOUND, HTTPStatus.GONE)
+            ):
+                raise MissingPageError(status) from None
 
             # 404 = Not found
             if status == _HTTP_STATUS_NOT_FOUND:

@@ -194,15 +194,15 @@ const SettingsModalSession = ({
 
   const isUniversalMode = true;
 
+  const mobileHeading = useRef<HTMLHeadingElement>(null);
   const [showMobileDetail, setShowMobileDetail] = useState(false);
-  const [securityAccessError, setSecurityAccessError] = useState<string | null>(null);
-
   useDependencyEffect(() => {
-    const requestedTab = new URLSearchParams(location.search).get('tab');
-    if (requestedTab === 'system-operations' || requestedTab === 'system_operations') {
-      setSelectedTab('system_operations');
+    if (!isLoading && isMobile && showMobileDetail && mobileHeading.current) {
+      mobileHeading.current.focus({ preventScroll: true });
+      window.scrollTo({ top: 0, behavior: 'instant' });
     }
-  }, [location.search, setSelectedTab]);
+  }, [isLoading, isMobile, selectedTab, showMobileDetail]);
+  const [securityAccessError, setSecurityAccessError] = useState<string | null>(null);
 
   const handleClose = useCallback(() => {
     setShowMobileDetail(false);
@@ -225,6 +225,28 @@ const SettingsModalSession = ({
     },
     [handleBack, isMobile, onMobileDetailChange, setSelectedTab],
   );
+
+  useDependencyEffect(() => {
+    const requestedTab = new URLSearchParams(location.search).get('tab');
+    if (requestedTab === 'system-operations' || requestedTab === 'system_operations') {
+      handleSelectTab('system_operations');
+    } else if (requestedTab === 'metadata') {
+      const provider = values.discovery?.METADATA_PROVIDER;
+      const selected = tabs.find(
+        (tab) => tab.name === provider && tab.group === 'metadata_providers',
+      );
+      handleSelectTab(
+        selected?.name ??
+          tabs.find((tab) => tab.group === 'metadata_providers')?.name ??
+          'discovery',
+      );
+    } else if (
+      requestedTab &&
+      tabs.some((tab) => tab.name === requestedTab && tab.name !== 'users')
+    ) {
+      handleSelectTab(requestedTab);
+    }
+  }, [location.search, handleSelectTab, isLoading]);
 
   const handleSave = useCallback(async () => {
     if (!selectedTab) return;
@@ -532,7 +554,9 @@ const SettingsModalSession = ({
               >
                 ←
               </button>
-              <h1 className="text-lg font-semibold">{currentTabDisplayName}</h1>
+              <h1 ref={mobileHeading} tabIndex={-1} className="text-lg font-semibold">
+                {currentTabDisplayName}
+              </h1>
             </header>
             {currentTabContent}
           </>

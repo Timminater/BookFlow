@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import threading
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
@@ -26,6 +27,8 @@ class KoboPatcherApp(ttk.Frame):
         self.account: BookFlowAccount | None = None
         self.code: PairingCode | None = None
         self.devices: list[KoboDevice] = []
+        self.backups: list[Path] = []
+        self.paused: list[ttk.Widget] = []
         self.selected: KoboDevice | None = None
         self.busy = False
         self.step = 0
@@ -87,9 +90,11 @@ class KoboPatcherApp(ttk.Frame):
             entry.grid(row=row + 1, column=0, sticky="ew", pady=(0, 6))
             if secret:
                 entry.bind("<Return>", lambda _: self.login())
-        self._button("Inloggen en verder", self.login, 8)
+        ttk.Style(self).configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 4))
+        self._button("Inloggen en verder", self.login, 8).configure(style="Primary.TButton",default="active")
         self._button("Externe login? Gebruik een koppelcode", self._code_page, 9)
-        self._button("Firmware-updates beheren of Kobo herstellen", self._restore_page, 10)
+        ttk.Separator(self.body).grid(row=10,column=0,sticky="ew",pady=(12,2))
+        self._button("Firmware-updates beheren of Kobo herstellen", self._restore_page, 11)
 
     def login(self) -> None:
         if self.busy:
@@ -127,9 +132,9 @@ class KoboPatcherApp(ttk.Frame):
         self.code_var.set("")
         self._show(1)
 
-    def _device_page(self) -> None:
+    def _device_page(self, *, restoring: bool = False) -> None:
         name = self.account.username if self.account else "het account van je koppelcode"
-        self._label(f"Kies de Kobo voor {name}", 0, title=True)
+        self._label("Kies de Kobo die je wilt herstellen of bijwerken" if restoring else f"Kies de Kobo voor {name}", 0, title=True)
         self._label("1. Sluit je Kobo met een USB-kabel aan op deze computer.\n2. Kies Verbinden op het scherm van de Kobo.\n3. Kies hieronder de juiste reader.", 1)
         self.device_box = ttk.Combobox(self.body, textvariable=self.device_var, state="readonly", width=65)
         self.device_box.grid(row=2, column=0, sticky="ew", pady=(8, 14))
@@ -177,7 +182,7 @@ class KoboPatcherApp(ttk.Frame):
         name = self.account.username if self.account else "Account van de koppelcode"
         self._label("Controleer je koppeling", 0, title=True)
         self._label(f"BookFlow: {urlsplit(origin).netloc}\nAccount: {name}\nKobo: {self._device_label(self.selected)}", 1)
-        self._label("We maken eerst een reservekopie van de configuratie. Daarna stellen we deze Kobo in voor jouw BookFlow-boeken. Bestaande boeken blijven staan.", 2)
+        self._label("We maken eerst een reservekopie van de configuratie. Pas als de nieuwe instellingen zijn opgeslagen en teruggelezen, bevestigen we de koppeling bij BookFlow. Bestaande boeken blijven staan.", 2)
         self._label("De officiële Kobo Store- en OverDrive-synchronisatie verandert. Een eerdere koppeling van dit account wordt vervangen. BookFlow blokkeert ook de normale wifi-controle op firmware, inclusief handmatige controles en beveiligingsupdates. Dit kun je later terugdraaien.", 3)
         self._button("Koppelen en Kobo instellen", self.patch, 4)
         self._button("Terug naar Kobo kiezen", lambda: self._show(1), 5)
@@ -218,7 +223,8 @@ class KoboPatcherApp(ttk.Frame):
         self._show(0)
 
     def _restore_page(self) -> None:
-        self._show(1)
+        self._clear_page()
+        self._device_page(restoring=True)
         self.step_var.set("Firmware-updates en herstel  ·  Kobo kiezen")
         self.next_button.configure(text="Firmware- en herstelopties openen", command=self._restore_options)
 
@@ -231,15 +237,33 @@ class KoboPatcherApp(ttk.Frame):
         self._button("Firmware-updates blokkeren", lambda: self._firmware(True), 1)
         self._button("Blokkade van firmware-updates opheffen", lambda: self._firmware(False), 2)
         self._label("Kobo herstellen", 3, title=True)
-        backups = KoboPatcher(self.selected).available_backups()
-        self.backup_box = ttk.Combobox(self.body, values=[str(path) for path in backups], state="readonly", width=65)
+        patcher = KoboPatcher(self.selected)
+        self.backups = patcher.available_backups()
+        labels = []
+        for number, path in enumerate(self.backups, start=1):
+            try:
+                date = datetime.fromtimestamp(path.stat().st_mtime).strftime("%d-%m-%Y %H:%M:%S")
+            except OSError:
+                date = "Datum onbekend"
+            purpose = "Oorspronkelijk" if path == patcher.original_backup_path else "Voor wijziging"
+            for marker, label in (("pre-patch", "Voor koppeling"), ("pre-firmware", "Voor firmware-instelling"), ("pre-restore","Voor herstel"), ("pre-official", "Voor Kobo-sync")):
+                if marker in path.name:
+                    purpose = label
+            labels.append(f"{number}. {date} · {purpose} · {self.selected.display_name}")
+        self.backup_box = ttk.Combobox(self.body, values=labels, state="readonly", width=65)
         self.backup_box.grid(row=4, column=0, sticky="ew")
-        if backups:
+        restore = self._button("Gekozen reservekopie terugzetten", self.restore_backup, 5)
+        if self.backups:
             self.backup_box.current(0)
-        self._button("Gekozen reservekopie terugzetten", self.restore_backup, 5)
-        self._button("Officiële Kobo-sync herstellen", self.restore_official, 6)
-        self._button("Veilig uitwerpen", self.eject, 7)
-        self._button("Terug", lambda: self._show(0), 8)
+        else:
+            self.backup_box.set("Geen reservekopieën gevonden op deze Kobo")
+            self.backup_box.state(["disabled"])
+            restore.state(["disabled"])
+        ttk.Separator(self.body).grid(row=6,column=0,sticky="ew",pady=(12,6))
+        self._label("Terug naar Kobo zonder BookFlow. Je boeken blijven staan.", 7)
+        self._button("Officiële Kobo-sync herstellen", self.restore_official, 8)
+        self._button("Veilig uitwerpen", self.eject, 9)
+        self._button("Terug", lambda: self._show(0), 10)
 
     def _firmware(self, enabled: bool) -> None:
         if self.busy or self.selected is None:
@@ -264,11 +288,12 @@ class KoboPatcherApp(ttk.Frame):
                       done, "Instelling opslaan en controleren…")
 
     def restore_backup(self) -> None:
-        if self.selected is None or not self.backup_box.get():
+        index = self.backup_box.current()
+        if self.selected is None or not 0 <= index < len(self.backups):
             self.status_var.set("Kies eerst een reservekopie.")
             return
         if messagebox.askyesno("Reservekopie terugzetten", "Wil je de gekozen configuratie terugzetten? We bewaren eerst de huidige configuratie."):
-            device, backup = self.selected, Path(self.backup_box.get())
+            device, backup = self.selected, self.backups[index]
             self._run(lambda: KoboPatcher(device).restore_backup(backup),
                       lambda _: self.status_var.set("Reservekopie hersteld. Werp de Kobo nu veilig uit."), "Reservekopie herstellen…")
 
@@ -291,8 +316,10 @@ class KoboPatcherApp(ttk.Frame):
             return
         self.busy = True
         self.status_var.set(status)
+        self.paused = []
         for child in self.body.winfo_children():
-            if isinstance(child, (ttk.Button, ttk.Entry, ttk.Combobox)):
+            if isinstance(child, (ttk.Button, ttk.Entry, ttk.Combobox)) and not child.instate(["disabled"]):
+                self.paused.append(child)
                 child.state(["disabled"])
 
         def worker():
@@ -310,9 +337,9 @@ class KoboPatcherApp(ttk.Frame):
             pass
         else:
             self.busy = False
-            for child in self.body.winfo_children():
-                if isinstance(child, (ttk.Button, ttk.Entry, ttk.Combobox)):
-                    child.state(["!disabled"])
+            for child in self.paused:
+                child.state(["!disabled"])
+            self.paused = []
             if error:
                 self.status_var.set(str(error) if isinstance(error, (AccountError, PairingError, PatchError))
                                     else "Deze stap is niet gelukt. Controleer de verbinding en probeer opnieuw.")

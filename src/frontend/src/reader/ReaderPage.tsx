@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
+import { useLanguage } from '../contexts/LanguageContext';
 import { useNetworkStatus } from '../contexts/NetworkStatusContext';
 import { useDependencyEffect } from '../hooks/useMountEffect';
 import {
@@ -37,44 +38,41 @@ interface ReaderOpenState {
   file: ReaderFile;
   /** `null` is a completed decision: it means no previous locator exists. */
   initialLocator: ReaderLocator | null;
+  serverProgress?: ReaderProgress | null;
 }
 
 export const ReaderPage = ({ accountId }: ReaderPageProps) => {
+  const nl = useLanguage().language === 'nl';
+  const offlineError = nl
+    ? 'Dit boek is offline niet beschikbaar.'
+    : 'The book could not be loaded offline.';
   const { bookId: rawBookId, fileId: rawFileId } = useParams();
   const navigate = useNavigate();
   const { isOnline } = useNetworkStatus();
   const [openState, setOpenState] = useState<ReaderOpenState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const pendingProgress = useRef<ReaderProgress | null>(null);
+  const pendingWrite = useRef<Promise<unknown> | null>(null);
   const timer = useRef<number | null>(null);
-  const objectUrl = useRef<string | null>(null);
 
   const bookId = positiveId(rawBookId);
   const fileId = positiveId(rawFileId);
   const file = openState?.file ?? null;
 
   const flushProgress = useCallback(async () => {
-    if (!bookId || !fileId || !pendingProgress.current) return;
-    const progress = pendingProgress.current;
-    pendingProgress.current = null;
-    try {
-      await offlineReadingLibrary.recordProgress(accountId, bookId, fileId, {
-        locator: progress.value,
-        progression: progress.progression,
-        completed: progress.completed,
-        lastReadAt: progress.updatedAt,
-      });
-      if (!isOnline) return;
-      const result = await syncOfflineProgress(offlineReadingStore, accountId, sendPendingProgress);
-      if (result.failed > 0) pendingProgress.current = progress;
-    } catch {
-      pendingProgress.current = progress;
+    const write = pendingWrite.current;
+    if (!write) return;
+    pendingWrite.current = null;
+    await write;
+    if (isOnline) {
+      await syncOfflineProgress(offlineReadingStore, accountId, sendPendingProgress).catch(
+        () => undefined,
+      );
     }
-  }, [accountId, bookId, fileId, isOnline]);
+  }, [accountId, isOnline]);
 
   useDependencyEffect(() => {
     if (!bookId || !fileId) {
-      setError('The book or file link is invalid.');
+      setError(nl ? 'Ongeldige boeklink.' : 'The book or file link is invalid.');
       return undefined;
     }
     let cancelled = false;
@@ -82,9 +80,8 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
     setOpenState(null);
     const releaseOfflineProtection = protectOfflineReaderFile(fileId);
     const openCached = async () => {
-      const cached = await offlineReadingLibrary.getBook(accountId, fileId);
-      if (!cached || cancelled) return false;
-      objectUrl.current = URL.createObjectURL(cached.content);
+      const cached = await offlineReadingLibrary.getBook(accountId, fileId).catch(() => null);
+      if (!cached || cancelled || cached.bookId !== bookId) return false;
       setOpenState({
         file: {
           bookId: cached.bookId,
@@ -92,20 +89,23 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
           title: cached.title,
           author: cached.author,
           format: cached.format,
-          contentUrl: objectUrl.current,
+          contentUrl: cached.contentUrl,
+          content: cached.content,
           etag: cached.etag,
         },
-        initialLocator: {
+        initialLocator: readerLocatorForOpen(loadReaderLocator(accountId, bookId, fileId), {
           value: cached.progress.locator,
           progression: cached.progress.progression,
-        },
+          updatedAt: cached.progress.lastReadAt,
+          completed: cached.progress.completed,
+        }),
       });
       return true;
     };
 
     if (!isOnline) {
       void openCached().then((opened) => {
-        if (!cancelled && !opened) setError('The book could not be loaded offline.');
+        if (!cancelled && !opened) setError(offlineError);
       });
     } else {
       void Promise.all([v1Api.book(bookId), getReaderProgress(bookId, fileId)]).then(
@@ -113,12 +113,18 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
           if (cancelled) return;
           const selected = detail.files.find((entry) => entry.id === fileId);
           if (!selected) {
-            setError('This file is no longer available in your library.');
+            setError(
+              nl
+                ? 'Dit bestand is niet meer beschikbaar in je bibliotheek.'
+                : 'This file is no longer available in your library.',
+            );
             return;
           }
           if (!canReadInBrowser(selected.file_format)) {
             setError(
-              `${selected.file_format.toUpperCase()} is not supported by the browser reader.`,
+              nl
+                ? 'Dit formaat wordt niet ondersteund door de webreader.'
+                : `${selected.file_format.toUpperCase()} is not supported by the browser reader.`,
             );
             return;
           }
@@ -131,9 +137,14 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
           });
           setOpenState({
             file: readerFile,
-            initialLocator: readerLocatorForOpen(loadReaderLocator(bookId, fileId), serverProgress),
+            initialLocator: readerLocatorForOpen(
+              loadReaderLocator(accountId, bookId, fileId),
+              serverProgress,
+            ),
+            serverProgress,
           });
-          const cached = await offlineReadingLibrary.getBook(accountId, fileId);
+          const cached = await offlineReadingLibrary.getBook(accountId, fileId).catch(() => null);
+          if (cancelled) return;
           const progress = serverProgress
             ? {
                 locator: serverProgress.value,
@@ -159,19 +170,29 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
               : offlineReadingLibrary.downloadAndCache(metadata, new Set([fileId]))
           ).catch(() => undefined);
         },
-        async () => {
-          if (!cancelled && !(await openCached()))
-            setError('The book could not be loaded offline.');
+        async (caught: unknown) => {
+          if (cancelled) return;
+          if (
+            caught &&
+            typeof caught === 'object' &&
+            'status' in caught &&
+            [401, 403, 404].includes(Number(caught.status))
+          ) {
+            setError(
+              nl
+                ? 'Dit bestand is niet meer beschikbaar in je bibliotheek.'
+                : 'This file is no longer available in your library.',
+            );
+            await offlineReadingStore.deleteBook(accountId, fileId).catch(() => undefined);
+            return;
+          }
+          if (!(await openCached()) && !cancelled) setError(offlineError);
         },
       );
     }
     return () => {
       cancelled = true;
       releaseOfflineProtection();
-      if (objectUrl.current) {
-        URL.revokeObjectURL(objectUrl.current);
-        objectUrl.current = null;
-      }
     };
   }, [accountId, bookId, fileId]);
 
@@ -180,25 +201,47 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
       if (timer.current !== null) window.clearTimeout(timer.current);
       void flushProgress();
     },
-    [flushProgress],
+    [flushProgress, bookId, fileId],
   );
 
   const scheduleProgress = useCallback(
     (locator: ReaderLocator) => {
       if (!bookId || !fileId) return;
-      saveReaderLocator(bookId, fileId, locator);
-      pendingProgress.current = {
-        ...locator,
-        completed: locator.progression >= 0.999,
-        updatedAt: new Date().toISOString(),
-      };
+      const updatedAt = new Date().toISOString();
+      saveReaderLocator(accountId, bookId, fileId, { ...locator, updatedAt });
+      // Persist immediately. Only the network request is debounced.
+      pendingWrite.current = offlineReadingLibrary
+        .recordProgress(
+          accountId,
+          bookId,
+          fileId,
+          {
+            locator: locator.value,
+            progression: locator.progression,
+            completed: locator.progression === 1,
+            lastReadAt: updatedAt,
+          },
+          new Set([fileId]),
+        )
+        .catch(() => {
+          if (!isOnline) return undefined;
+          return v1Api
+            .setReadingProgress(bookId, locator.progression, false, {
+              accountId,
+              fileId,
+              locator: { value: locator.value, progression: locator.progression },
+              clientUpdatedAt: updatedAt,
+              completed: locator.progression === 1,
+            })
+            .catch(() => undefined);
+        });
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = window.setTimeout(() => {
         timer.current = null;
         void flushProgress();
       }, 1500);
     },
-    [bookId, fileId, flushProgress],
+    [accountId, bookId, fileId, isOnline, flushProgress],
   );
 
   const loadActionFile = useCallback(async (): Promise<File> => {
@@ -221,17 +264,20 @@ export const ReaderPage = ({ accountId }: ReaderPageProps) => {
             void navigate(isOnline ? '/library' : '/');
           }}
         >
-          Back to library
+          {nl ? 'Terug naar bibliotheek' : 'Back to library'}
         </button>
       </div>
     );
   }
 
-  if (!file) return <p className="p-8 text-sm opacity-70">Opening book…</p>;
+  if (!file)
+    return <p className="p-8 text-sm opacity-70">{nl ? 'Boek openen…' : 'Opening book…'}</p>;
 
   return (
     <BrowserReader
+      key={file.fileId}
       file={file}
+      serverProgress={openState?.serverProgress}
       initialLocator={openState?.initialLocator}
       adapterFactory={readerAdapterFactory}
       onBack={() => {

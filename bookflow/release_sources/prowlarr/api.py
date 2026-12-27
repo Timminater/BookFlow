@@ -10,6 +10,7 @@ import requests
 from bookflow.core.logger import setup_logger
 from bookflow.core.utils import normalize_http_url
 from bookflow.download.network import get_ssl_verify
+from bookflow.release_sources import SourceUnavailableError
 from bookflow.release_sources.prowlarr.torznab import parse_torznab_xml
 from bookflow.release_sources.prowlarr.utils import coerce_float_like, coerce_int_like
 
@@ -328,20 +329,17 @@ class ProwlarrClient:
                 },
                 verify=get_ssl_verify(url),
             )
-            if not response.ok:
-                with suppress(Exception):
-                    error_body = response.text[:500]
-                    logger.error("Prowlarr Torznab error response: %s", error_body)
             response.raise_for_status()
 
-            results = parse_torznab_xml(response.text)
+            results = parse_torznab_xml(response.text, strict=True)
             # Ensure indexerId is always set (Prowlarr includes it, but be defensive).
             for r in results:
                 if r.get("indexerId") is None:
                     r["indexerId"] = int(indexer_id)
-        except Exception:
-            logger.exception("Prowlarr Torznab search failed for indexer %s", indexer_id)
-            return []
+        except requests.exceptions.Timeout as exc:
+            raise TimeoutError("Prowlarr indexer timed out") from exc
+        except _PROWLARR_CLIENT_ERRORS as exc:
+            raise SourceUnavailableError("Prowlarr indexer search failed") from exc
         else:
             return results
 

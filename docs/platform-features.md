@@ -7,10 +7,25 @@ searches title, subtitle, author, series, ISBN and description through SQLite
 FTS5. Catalog metadata is shared; personal files, downloads, Kobo shelves and
 reading progress remain entitlement-scoped.
 
-Only the current reading state is stored. Progress is monotonic between 0 and
-100 percent unless a user explicitly resets it in BookFlow. A completed book
-is removed from "currently reading". Paired Kobo devices exchange the same
+BookFlow keeps the current reading state and up to five recent precise positions
+per account and edition. A newer timestamped action may move progress backward.
+A completed book leaves "currently reading". Paired Kobo devices exchange the same
 state at `GET/PUT /api/kobo/<token>/v1/library/<book-id>/state`.
+
+## Personal shelves and series
+
+In **My library**, combine a search with file availability, format, reading
+status and sort order. Save up to 50 named filters per user. Reopen a shelf
+to apply its filters to the current library. Only the owner sees a saved
+shelf. See [Kobo collections](kobo.md#smart-shelves-and-kobo-collections) for
+the optional one-way projection onto an e-reader.
+
+After a book reaches 100%, Home suggests the next known volume by the same
+author in the same series. Fractional volumes count. Missing volume numbers
+and ambiguous titles leave the series visible without guessing. If an enabled
+provider supports series monitoring, the reader can follow the series. Hiding
+a suggestion applies to that reader and finished volume. Kobo Discover shows
+only suggestions with an imported file. No request is created by browsing.
 
 ## Author and series monitors
 
@@ -18,7 +33,9 @@ Open Library declares author-monitor support. Hardcover declares author and
 series support and requires its normal API configuration. Scans are durable,
 retry after process restarts, run daily with jitter, and deduplicate provider
 books, requests and request processes. `notify`, `request`, and authorized
-`auto_acquire` actions are supported.
+`auto_acquire` actions are supported. Each monitor tracks its own discoveries.
+A future publication becomes eligible when its year arrives. Matching a shared
+catalog record alone does not count as a personal copy.
 
 ## Windows Kobo patcher
 
@@ -34,8 +51,9 @@ The code contains only the BookFlow origin, random pairing identity/nonce,
 expiry and protocol version. The server validates its HMAC and stores only a
 nonce hash. Claim attempts are rate-limited per code identity and source IP.
 Public origins require HTTPS; loopback/private-LAN HTTP requires an explicit
-warning in the patcher. Completing a claim is bound to the exact origin the
-user confirmed, and a failed patch revokes the newly issued Kobo token.
+warning in the patcher. A reserved endpoint remains inactive until the patcher
+reads the saved configuration back and confirms the same endpoint. A failed
+write leaves the previous pairing valid.
 
 `BookFlowKoboPatcher-<version>-win-x64.exe` is built with Python 3.12,
 Tkinter and PyInstaller `--onefile --windowed --noupx`. The release includes a
@@ -79,8 +97,43 @@ Configure:
 Users may register multiple HTTPS (or loopback) browser endpoints, send a test
 notification and filter
 monitor, request, availability, request-process, metadata-report and backup events.
-Delivery uses durable jobs. Endpoints returning HTTP 404 or 410 are retired.
+Delivery uses a separate durable job for each subscribed device and event.
+Retries skip successful recipients. An incomplete VAPID configuration or zero
+active subscriptions leaves the browser queue empty. Endpoints returning
+HTTP 404 or 410 are retired.
 Subscription key material is never returned by list routes or put in jobs/logs.
+
+## Review files and imports
+
+1. Place an EPUB in the `inbox` subdirectory of the configured books directory
+   (normally `/books/inbox`). In Admin operations, open **Review import folder**
+   and scan the folder. The scan lists up to 20 files per page. It skips nested
+   folders and refuses symlinks, invalid containers and files over 100 MiB.
+2. Check title, author, language, existing files and matching request count.
+   A matching digest identifies an exact duplicate. Choose an existing catalog
+   record and approve the import. Use manual upload on the intended book page
+   when no matching title is found. The inbox is never automatically emptied.
+3. BookFlow rechecks the digest of the staged copy and uses the normal
+   catalog import path. A changed file requires a new review. A failed
+   item does not affect its neighbors. The inbox needs no background watcher.
+
+New EPUB imports record container, package, reading order and chapter
+reference checks. These structural checks are not a full EPUBCheck report.
+Review up to 50 files at once in **EPUB checks and reports**, search by title
+or book ID, and recheck after a correction. Rechecking verifies the stored
+digest and never rewrites an original. Package warnings alone do not trigger
+automatic replacement.
+
+A reader can report an opening issue, a Kobo-only problem or incorrect
+metadata for a file in their own library. An administrator can inspect it
+and resolve reports for the file. Only a confirmed wrong book or wrong
+edition uses the shared replacement workflow. Other readers' copies remain
+available during investigation.
+
+The operations page also shows attempts unchanged for 24 hours, with the
+client reference indicator, recipient count and existing import status.
+Check the actual download client before retrying. Opening the page never
+submits a download.
 
 ## Metadata governance
 
@@ -99,7 +152,11 @@ administrators can set the number of daily recovery points and older weekly
 recovery points. The defaults are seven and four, respectively. Day and week
 boundaries use UTC. Setting both values to zero keeps all backups.
 BookFlow applies the policy to registered backups after the next successful
-backup and preserves archives for staged restores.
+backup and preserves archives for staged restores. The storage overview
+separates missing records from present files, shows free disk space, the
+latest recorded successful verification and an uncompressed size estimate.
+Keep a separate backup of your books. A missing archive record cannot
+suppress a scheduled replacement.
 BookFlow schedules a durable daily backup with jitter in addition to manual
 creation. Backup failures can trigger a personal web-push rule.
 

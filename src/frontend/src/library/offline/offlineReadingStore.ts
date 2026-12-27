@@ -3,7 +3,8 @@
  * one containment boundary: every value stored here is written by this module.
  */
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-type-assertion, typescript/no-unnecessary-type-assertion, typescript/no-unnecessary-type-parameters */
-import type { OfflineBook, PendingProgress } from './types';
+import { getBasePath } from '../../utils/basePath';
+import type { OfflineBook, PendingProgress, ReadingProgress } from './types';
 
 export interface OfflineReadingStore {
   getBook(accountId: string, fileId: number): Promise<OfflineBook | null>;
@@ -14,10 +15,68 @@ export interface OfflineReadingStore {
   listPendingProgress(accountId: string): Promise<PendingProgress[]>;
   putPendingProgress(progress: PendingProgress): Promise<void>;
   deletePendingProgress(accountId: string, fileId: number): Promise<void>;
+  acknowledge(action: PendingProgress, server: ReadingProgress | null): Promise<void>;
   clearAccount(accountId: string): Promise<void>;
 }
 
-export const OFFLINE_READER_DATABASE_NAME = 'bookflow-offline-reader';
+export const OFFLINE_READER_DATABASE_NAME = `bookflow-offline-reader:${encodeURIComponent(getBasePath())}`;
+
+interface Records {
+  book?: OfflineBook;
+  pending?: PendingProgress;
+}
+
+type Mutation = (current: Records) => {
+  book?: OfflineBook | null;
+  pending?: PendingProgress | null;
+};
+
+const newer = (left: ReadingProgress | undefined, right: ReadingProgress): boolean =>
+  Boolean(left && Date.parse(left.lastReadAt) > Date.parse(right.lastReadAt));
+
+const cacheBook =
+  (incoming: OfflineBook): Mutation =>
+  ({ book, pending }) => {
+    let progress = incoming.progress;
+    if (book && newer(book.progress, progress)) progress = book.progress;
+    if (pending && !newer(progress, pending)) progress = pending;
+    return { book: { ...incoming, progress } };
+  };
+
+const queue =
+  (action: PendingProgress): Mutation =>
+  ({ book, pending }) => {
+    if (newer(pending, action)) return {};
+    return {
+      pending: action,
+      ...(book && !newer(book.progress, action)
+        ? { book: { ...book, progress: action, lastAccessedAt: action.lastReadAt } }
+        : {}),
+    };
+  };
+
+const acknowledge =
+  (action: PendingProgress, server: ReadingProgress | null): Mutation =>
+  ({ book, pending }) => {
+    if (
+      !pending ||
+      pending.actionId !== action.actionId ||
+      pending.lastReadAt !== action.lastReadAt
+    )
+      return {};
+    if (
+      !book ||
+      !server ||
+      (newer(book.progress, server) && book.progress.lastReadAt !== action.lastReadAt)
+    )
+      return { pending: null };
+    return {
+      pending: null,
+      book: server.completed
+        ? null
+        : { ...book, progress: server, lastAccessedAt: server.lastReadAt },
+    };
+  };
 export const OFFLINE_READER_DATABASE_VERSION = 2;
 const BOOKS_STORE = 'books';
 const PROGRESS_STORE = 'progress';
@@ -96,7 +155,7 @@ export class IndexedDbOfflineReadingStore implements OfflineReadingStore {
   }
 
   async putBook(book: OfflineBook): Promise<void> {
-    await this.put(BOOKS_STORE, { ...book, key: recordKey(book.accountId, book.fileId) });
+    await this.mutate(book.accountId, book.fileId, cacheBook(book));
   }
 
   async deleteBook(accountId: string, fileId: number): Promise<void> {
@@ -122,10 +181,11 @@ export class IndexedDbOfflineReadingStore implements OfflineReadingStore {
   }
 
   async putPendingProgress(progress: PendingProgress): Promise<void> {
-    await this.put(PROGRESS_STORE, {
-      ...progress,
-      key: recordKey(progress.accountId, progress.fileId),
-    });
+    await this.mutate(progress.accountId, progress.fileId, queue(progress));
+  }
+
+  async acknowledge(action: PendingProgress, server: ReadingProgress | null) {
+    await this.mutate(action.accountId, action.fileId, acknowledge(action, server));
   }
 
   async deletePendingProgress(accountId: string, fileId: number): Promise<void> {
@@ -179,11 +239,24 @@ export class IndexedDbOfflineReadingStore implements OfflineReadingStore {
     }
   }
 
-  private async put(storeName: string, record: StoredBook | StoredProgress): Promise<void> {
+  // The comparison and both writes must share a read-write transaction. A
+  // second tab may turn the page before an older server response arrives.
+  private async mutate(accountId: string, fileId: number, change: Mutation): Promise<void> {
     const database = await openOfflineReaderDatabase();
     try {
-      const transaction = database.transaction(storeName, 'readwrite');
-      await requestResult(transaction.objectStore(storeName).put(record));
+      const key = recordKey(accountId, fileId);
+      const transaction = database.transaction([BOOKS_STORE, PROGRESS_STORE], 'readwrite');
+      const books = transaction.objectStore(BOOKS_STORE);
+      const actions = transaction.objectStore(PROGRESS_STORE);
+      const [book, pending] = await Promise.all([
+        requestResult(books.get(key)) as Promise<StoredBook | undefined>,
+        requestResult(actions.get(key)) as Promise<StoredProgress | undefined>,
+      ]);
+      const next = change({ book, pending });
+      if (next.book === null) books.delete(key);
+      else if (next.book) books.put({ ...next.book, key });
+      if (next.pending === null) actions.delete(key);
+      else if (next.pending) actions.put({ ...next.pending, key });
       await transactionComplete(transaction);
     } finally {
       database.close();
@@ -216,7 +289,7 @@ export class MemoryOfflineReadingStore implements OfflineReadingStore {
   }
 
   async putBook(book: OfflineBook): Promise<void> {
-    this.books.set(recordKey(book.accountId, book.fileId), book);
+    this.mutate(book.accountId, book.fileId, cacheBook(book));
   }
 
   async deleteBook(accountId: string, fileId: number): Promise<void> {
@@ -232,7 +305,20 @@ export class MemoryOfflineReadingStore implements OfflineReadingStore {
   }
 
   async putPendingProgress(progress: PendingProgress): Promise<void> {
-    this.progress.set(recordKey(progress.accountId, progress.fileId), progress);
+    this.mutate(progress.accountId, progress.fileId, queue(progress));
+  }
+
+  async acknowledge(action: PendingProgress, server: ReadingProgress | null) {
+    this.mutate(action.accountId, action.fileId, acknowledge(action, server));
+  }
+
+  private mutate(accountId: string, fileId: number, change: Mutation) {
+    const key = recordKey(accountId, fileId);
+    const next = change({ book: this.books.get(key), pending: this.progress.get(key) });
+    if (next.book === null) this.books.delete(key);
+    else if (next.book) this.books.set(key, next.book);
+    if (next.pending === null) this.progress.delete(key);
+    else if (next.pending) this.progress.set(key, next.pending);
   }
 
   async deletePendingProgress(accountId: string, fileId: number): Promise<void> {

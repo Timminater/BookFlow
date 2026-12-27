@@ -10,10 +10,13 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Never, Protocol
 
 from bookflow.core.attempt_policy import FailureCode, FailureDisposition, decide_attempt_failure
-from bookflow.core.request_workflow_service import RequestWorkflowService
+from bookflow.core.request_workflow_service import (
+    ACTIVE_REQUEST_PROCESS_STATUSES,
+    RequestWorkflowService,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from os import PathLike
 
 
@@ -143,6 +146,7 @@ class AttemptService:
         *,
         adapter_name: str,
         adapter: DownloadAdapter,
+        queue_task_id_for: Callable[[Mapping[str, Any]], str] | None = None,
     ) -> dict[str, Any] | None:
         """Claim the next candidate before performing the idempotent client add."""
         conn = self._connect()
@@ -154,6 +158,9 @@ class AttemptService:
             ).fetchone()
             if request_process is None:
                 _raise_attempt("Request not found")
+            if request_process["status"] not in ACTIVE_REQUEST_PROCESS_STATUSES:
+                conn.commit()
+                return None
             if request_process["active_request_attempt_id"] is not None:
                 active = conn.execute(
                     "SELECT * FROM request_attempts WHERE id = ?",
@@ -161,6 +168,13 @@ class AttemptService:
                 ).fetchone()
                 conn.commit()
                 return dict(active) if active is not None else None
+            if not conn.execute(
+                """SELECT 1 FROM request_process_recipients r JOIN requests q ON q.id=r.request_id
+                   WHERE r.request_process_id=? AND q.status='approved' LIMIT 1""",
+                (request_process_id,),
+            ).fetchone():
+                conn.commit()
+                return None
             retry = conn.execute(
                 """
                 SELECT request_attempts.id AS request_attempt_id, release_candidates.*
@@ -187,6 +201,38 @@ class AttemptService:
                 )
                 conn.commit()
                 return None
+            candidate_payload = dict(candidate)
+            reserved_id = None
+            if queue_task_id_for is not None:
+                # The in-process queue can call us back before add() returns.
+                # Reserve its stable identifier under the same writer lock as
+                # the attempt. A cancelled request can still be downloading.
+                task_id = queue_task_id_for(candidate_payload)
+                reserved_id = f"{candidate['source']}:{task_id}"
+                retry_id = retry["request_attempt_id"] if retry is not None else None
+                if conn.execute(
+                    """SELECT 1 FROM request_attempts
+                       WHERE client_type=? AND external_job_id=? AND id IS NOT ?
+                         AND status NOT IN ('failed','completed','cancelled')
+                       UNION ALL
+                       SELECT 1 FROM download_history WHERE task_id=? AND final_status='active'
+                       LIMIT 1""",
+                    (adapter_name, reserved_id, retry_id, task_id),
+                ).fetchone():
+                    conn.execute(
+                        """UPDATE request_processes SET status='needs_attention',
+                           error_code='source_already_active', updated_at=CURRENT_TIMESTAMP
+                           WHERE id=?""",
+                        (request_process_id,),
+                    )
+                    conn.commit()
+                    return None
+                conn.execute(
+                    """UPDATE request_attempts SET external_job_id=NULL
+                       WHERE client_type=? AND external_job_id=?
+                         AND status IN ('failed','completed','cancelled')""",
+                    (adapter_name, reserved_id),
+                )
             if retry is not None:
                 request_attempt_id = int(retry["request_attempt_id"])
                 conn.execute(
@@ -218,6 +264,12 @@ class AttemptService:
                     (request_process_id, candidate["id"], adapter_name, attempt_number),
                 )
                 request_attempt_id = _required_request_attempt_id(cursor)
+            if reserved_id is not None:
+                conn.execute(
+                    """UPDATE request_attempts SET status='submitted', external_job_id=?
+                       WHERE id=?""",
+                    (reserved_id, request_attempt_id),
+                )
             conn.execute(
                 """
                 UPDATE request_processes
@@ -232,11 +284,8 @@ class AttemptService:
                 ),
             )
             conn.commit()
-            candidate_payload = dict(candidate)
-        except Exception:
-            conn.rollback()
+        finally:
             conn.close()
-            raise
 
         idempotency_key = f"request_process:{request_process_id}:attempt:{request_attempt_id}"
         try:
@@ -252,17 +301,20 @@ class AttemptService:
             )
             raise
 
+        conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             now = datetime.now(UTC).isoformat(timespec="seconds")
-            conn.execute(
-                """
-                UPDATE request_attempts
-                SET status = 'submitted', external_job_id = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (external_job_id, now, request_attempt_id),
-            )
+            # A fast callback may already have completed the attempt. Never
+            # overwrite that result or reclaim a subsequently reused ID.
+            if reserved_id is None:
+                conn.execute(
+                    """UPDATE request_attempts
+                       SET status = CASE WHEN status='queued' THEN 'submitted' ELSE status END,
+                           external_job_id = ?, updated_at = ?
+                       WHERE id = ? AND status IN ('queued','cancelled')""",
+                    (external_job_id, now, request_attempt_id),
+                )
             row = conn.execute(
                 "SELECT * FROM request_attempts WHERE id = ?",
                 (request_attempt_id,),
@@ -283,15 +335,17 @@ class AttemptService:
         code: FailureCode,
         *,
         error_message: str | None = None,
-    ) -> FailureDisposition:
+    ) -> FailureDisposition | None:
         """Persist failure classification and unblock the next safe action."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             attempt = conn.execute(
                 """
-                SELECT request_attempts.*, release_candidates.fingerprint
+                SELECT request_attempts.*, release_candidates.fingerprint,
+                       p.active_request_attempt_id, p.status AS process_status
                 FROM request_attempts
+                JOIN request_processes p ON p.id=request_attempts.request_process_id
                 JOIN release_candidates
                   ON release_candidates.id = request_attempts.candidate_id
                 WHERE request_attempts.id = ?
@@ -300,6 +354,11 @@ class AttemptService:
             ).fetchone()
             if attempt is None:
                 _raise_attempt("Attempt not found")
+            if (
+                attempt["active_request_attempt_id"] != request_attempt_id
+                or attempt["process_status"] not in ACTIVE_REQUEST_PROCESS_STATUSES
+            ):
+                return None
             decision = decide_attempt_failure(
                 code,
                 retries_already_scheduled=int(attempt["retry_count"]),
@@ -511,32 +570,13 @@ class AttemptService:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            attempt = conn.execute(
-                "SELECT * FROM request_attempts WHERE id = ?",
-                (request_attempt_id,),
-            ).fetchone()
-            if attempt is None:
-                _raise_attempt("Attempt not found")
-            now = datetime.now(UTC).isoformat(timespec="seconds")
-            conn.execute(
-                """
-                UPDATE request_attempts
-                SET status = 'completed', imported_file_id = ?, updated_at = ?, completed_at = ?
-                WHERE id = ?
-                """,
-                (file_id, now, now, request_attempt_id),
+            fulfilled = RequestWorkflowService(self._db_path).finish_attempt(
+                conn, request_attempt_id, file_id
             )
             conn.commit()
-        except Exception:
-            conn.rollback()
+            return fulfilled
+        finally:
             conn.close()
-            raise
-        else:
-            conn.close()
-        return RequestWorkflowService(self._db_path).complete_request_process(
-            attempt["request_process_id"],
-            file_id=file_id,
-        )
 
     def serialize_attempt(self, request_attempt_id: int) -> str:
         """Return an audit-safe representation without external payload secrets."""

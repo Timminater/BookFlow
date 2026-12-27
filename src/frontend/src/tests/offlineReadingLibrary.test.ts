@@ -90,7 +90,7 @@ describe('OfflineReadingLibrary', () => {
     ]);
   });
 
-  it('queues completed progress but releases the bulky offline book', async () => {
+  it('retains the file until the server confirms completion', async () => {
     const store = new MemoryOfflineReadingStore();
     const library = new OfflineReadingLibrary(store, fetch, () => timestampAt(0));
     await library.cacheBook(baseInput(1));
@@ -101,9 +101,11 @@ describe('OfflineReadingLibrary', () => {
       completed: true,
     });
 
-    expect(result).toEqual({ evictedFileIds: [1], deferredFileIds: [] });
-    expect(await library.getBook(accountId, 1)).toBeNull();
+    expect(result).toEqual({ evictedFileIds: [], deferredFileIds: [] });
+    expect(await library.getBook(accountId, 1)).not.toBeNull();
     expect(await store.getPendingProgress(accountId, 1)).toMatchObject({ completed: true });
+    await syncOfflineProgress(store, accountId, async (update) => ({ progress: update }));
+    expect(await library.getBook(accountId, 1)).toBeNull();
   });
 
   it('uses an ETag to avoid replacing an unchanged cached file', async () => {
@@ -156,6 +158,7 @@ describe('syncOfflineProgress', () => {
       failed: 0,
     });
     expect(setProgress).toHaveBeenCalledWith(7, 0.18, false, {
+      accountId,
       fileId: 1,
       locator: { value: 'page:36', progression: 0.18 },
       clientUpdatedAt: timestamps[0],
@@ -217,4 +220,41 @@ describe('syncOfflineProgress', () => {
     expect(result).toEqual({ sent: 1, discardedAsStale: 0, failed: 0 });
     expect(await store.getPendingProgress(accountId, 1)).toMatchObject({ locator: 'newer-local' });
   });
+});
+
+it.each([0.9989, 0.999, 0.9995, 1])(
+  'only completes progress at exactly one (%s)',
+  async (progression) => {
+    const store = new MemoryOfflineReadingStore();
+    const library = new OfflineReadingLibrary(store, fetch, () => timestampAt(0));
+    await library.cacheBook(baseInput(1));
+    await library.recordProgress(accountId, 7, 1, {
+      progression,
+      completed: true,
+      locator: 'page:20',
+    });
+    expect((await store.getPendingProgress(accountId, 1))?.completed).toBe(progression === 1);
+    expect((await store.getBook(accountId, 1))?.content.size).toBeGreaterThan(0);
+  },
+);
+
+it('does not acknowledge another tab writing at the same millisecond', async () => {
+  const store = new MemoryOfflineReadingStore();
+  const library = new OfflineReadingLibrary(store, fetch, () => timestampAt(0));
+  await library.cacheBook(baseInput(1));
+  await library.recordProgress(accountId, 7, 1, {
+    progression: 0.7,
+    completed: false,
+    locator: 'page:70',
+  });
+  await syncOfflineProgress(store, accountId, async (update) => {
+    await library.recordProgress(accountId, 7, 1, {
+      progression: 0.2,
+      completed: false,
+      locator: 'page:20',
+    });
+    return { progress: update };
+  });
+  expect((await store.getPendingProgress(accountId, 1))?.locator).toBe('page:20');
+  expect((await store.getBook(accountId, 1))?.progress.locator).toBe('page:20');
 });

@@ -335,7 +335,7 @@ export const UserEditActions = ({
             <button
               type="button"
               onClick={onDelete}
-              className="rounded-lg border border-red-500/40 px-4 py-2 text-sm font-medium text-red-600 transition-colors hover:bg-red-500/10"
+              className="rounded-lg border border-red-500/40 px-4 py-2 text-sm font-medium text-red-800 transition-colors hover:bg-red-500/10 dark:text-red-200"
             >
               {t('admin.deleteUser')}
             </button>

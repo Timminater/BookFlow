@@ -48,6 +48,13 @@ def register_backup_routes(
         items = service.list()
         return jsonify({"items": items, "total": len(items)})
 
+    @blueprint.get("/storage")
+    def backup_space() -> tuple[Response, int] | Response:
+        _, failure = admin()
+        if failure:
+            return failure
+        return jsonify(service.storage_overview())
+
     @blueprint.get("/retention")
     def get_retention() -> tuple[Response, int] | Response:
         _, failure = admin()

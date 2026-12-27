@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from bookflow.core.book_groups import book_group_key_sql
+from bookflow.core.reading_positions import outdated_action, previous_positions, remember_position
 from bookflow.metadata_providers import get_provider_monitoring_capabilities
 
 
@@ -512,7 +513,9 @@ class CatalogMonitorService:
                 "SELECT * FROM user_reading_progress WHERE user_id = ? AND book_id = ?",
                 (user_id, book_id),
             ).fetchone()
-        return dict(row) if row else None
+            if row is None:
+                return None
+            return {**dict(row), "previous_positions": previous_positions(conn, user_id, book_id)}
 
     def list_active_progress(self, *, user_id: int, offset: int, limit: int) -> dict[str, Any]:
         with self._connect() as conn:
@@ -531,7 +534,7 @@ class CatalogMonitorService:
                 AND EXISTS (SELECT 1 FROM user_library ul WHERE ul.user_id = rp.user_id AND ul.book_id = rp.book_id)
                 AND EXISTS (SELECT 1 FROM book_files bf JOIN user_file_entitlements ufe ON ufe.file_id = bf.id
                     WHERE bf.book_id = rp.book_id AND ufe.user_id = rp.user_id AND bf.import_status = 'imported')
-                ORDER BY rp.updated_at DESC, rp.book_id DESC LIMIT ? OFFSET ?""",
+                ORDER BY julianday(COALESCE(rp.reader_updated_at, rp.updated_at)) DESC, rp.book_id DESC LIMIT ? OFFSET ?""",
                 (user_id, self._page(limit), max(0, offset)),
             ).fetchall()
         return {
@@ -604,21 +607,17 @@ class CatalogMonitorService:
                     conn.rollback()
                     raise PermissionError("File is not available to this user")
             old = conn.execute(
-                """SELECT progress, revision, reader_updated_at
+                """SELECT *
                 FROM user_reading_progress WHERE user_id = ? AND book_id = ?""",
                 (user_id, book_id),
             ).fetchone()
-            if reader_update and old is not None and old["reader_updated_at"] is not None:
-                existing_reader_updated_at = self._normalize_reader_updated_at(
-                    str(old["reader_updated_at"])
-                )
-                if existing_reader_updated_at > normalized_reader_updated_at:
+            if reader_update:
+                now = datetime.now(UTC)
+                action = min(datetime.fromisoformat(normalized_reader_updated_at), now)
+                normalized_reader_updated_at = action.isoformat(timespec="microseconds")
+                if old is not None and outdated_action(old, action, now):
                     conn.rollback()
-                    current = conn.execute(
-                        "SELECT * FROM user_reading_progress WHERE user_id = ? AND book_id = ?",
-                        (user_id, book_id),
-                    ).fetchone()
-                    return dict(current)
+                    return dict(old)
             if (
                 old is not None
                 and float(progress) < float(old["progress"])
@@ -627,6 +626,7 @@ class CatalogMonitorService:
             ):
                 conn.rollback()
                 raise CatalogMonitorError("Progress may only decrease after an explicit reset")
+            remember_position(conn, old)
             revision = int(old["revision"]) + 1 if old else 1
             active = int(float(progress) < 100)
             if reader_update:
@@ -703,6 +703,9 @@ class CatalogMonitorService:
                 conn.rollback()
                 return False
             revision = int(old["revision"]) + 1
+            conn.execute(
+                "DELETE FROM reader_checkpoints WHERE user_id=? AND book_id=?", (user_id, book_id)
+            )
             conn.execute(
                 """UPDATE user_reading_progress SET progress = 0, active = 0, source = 'web',
                    revision = ?, updated_at = CURRENT_TIMESTAMP, locator_json = NULL, file_id = NULL,

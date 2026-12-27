@@ -15,6 +15,13 @@ export interface V1Page<T> {
 }
 
 export interface V1ReadingProgress {
+  previous_positions?: {
+    file_id: number;
+    locator: string;
+    progression: number;
+    source: string;
+    read_at: string;
+  }[];
   book_id: number;
   progress: number;
   progression?: number;
@@ -94,6 +101,7 @@ export interface V1BulkLibraryResponse {
 }
 
 export interface V1UserRequest {
+  request_process_id?: number | null;
   id: number;
   book_id: number;
   title: string;
@@ -102,6 +110,7 @@ export interface V1UserRequest {
   content_type: 'ebook';
   status: string;
   delivery_state: string | null;
+  search_error?: string | null;
   created_at: string;
   updated_at: string;
   profile_id?: number | null;
@@ -326,7 +335,7 @@ export interface V1BookDetail {
         next_search_at: string | null;
       })
     | null;
-  kobo: { desired_state: 'active' | 'deleted'; revision: number } | null;
+  kobo: { desired_state: 'active' | 'deleted'; revision: number; source?: string } | null;
 }
 
 export interface V1Request {
@@ -351,6 +360,8 @@ export interface V1AdminRequest extends V1Request {
 }
 
 export interface V1RequestProcess {
+  error_code?: string | null;
+  search_errors_json?: string | null;
   id: number;
   book_id: number;
   status: string;
@@ -363,6 +374,7 @@ export interface V1RequestProcess {
 }
 
 export interface V1Candidate {
+  normalized_json?: string | null;
   id: number;
   request_process_id: number;
   accepted: 0 | 1;

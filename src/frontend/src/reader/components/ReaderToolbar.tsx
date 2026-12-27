@@ -14,6 +14,8 @@ interface ReaderToolbarProps {
   onToggleToc: () => void;
   onToggleSettings: () => void;
   onToggleFullscreen: () => void;
+  onSearch?: () => void;
+  onHistory?: () => void;
   onDownload: () => Promise<void>;
 }
 
@@ -73,9 +75,13 @@ export const ReaderToolbar = ({
   onToggleToc,
   onToggleSettings,
   onToggleFullscreen,
+  onSearch,
+  onHistory,
   onDownload,
 }: ReaderToolbarProps) => {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const searchLabel = language === 'nl' ? 'Zoek in boek' : 'Search book';
+  const historyLabel = language === 'nl' ? 'Leesplekken' : 'Reading history';
   const [downloading, setDownloading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -108,6 +114,7 @@ export const ReaderToolbar = ({
   return (
     <>
       <header
+        inert={!controlsVisible}
         className={`absolute inset-x-0 top-0 z-20 border-b border-black/10 transition-transform dark:border-white/10 ${
           controlsVisible ? 'translate-y-0' : '-translate-y-full'
         } ${preferences.theme === 'dark' ? 'bg-slate-950 text-slate-100' : 'bg-white/95 text-slate-900'}`}
@@ -136,7 +143,34 @@ export const ReaderToolbar = ({
           <span className="shrink-0 text-xs opacity-65" aria-label={t('webReader.readingProgress')}>
             {formatReaderProgress(position)}
           </span>
-          <div className="hidden items-center gap-2 sm:flex">
+          {onSearch && (
+            <button
+              type="button"
+              className={mobileIconButtonClass}
+              aria-label={searchLabel}
+              title={searchLabel}
+              onClick={onSearch}
+            >
+              <svg
+                aria-hidden="true"
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <circle cx="10" cy="10" r="7" />
+                <path d="m15 15 6 6" />
+              </svg>
+            </button>
+          )}
+          <div className="hidden items-center gap-2 lg:flex">
+            {onHistory && (
+              <button type="button" className={desktopButtonClass} onClick={onHistory}>
+                {historyLabel}
+              </button>
+            )}
             <button
               type="button"
               className={desktopButtonClass}
@@ -155,7 +189,7 @@ export const ReaderToolbar = ({
               {t('webReader.fullscreen')}
             </button>
           </div>
-          <div className="relative sm:hidden" ref={actionsRef}>
+          <div className="relative lg:hidden" ref={actionsRef}>
             <button
               ref={actionsButtonRef}
               type="button"
@@ -186,6 +220,16 @@ export const ReaderToolbar = ({
                 >
                   {t('webReader.download')}
                 </button>
+                {onHistory && (
+                  <button
+                    role="menuitem"
+                    type="button"
+                    className={menuItemClass}
+                    onClick={() => menuAction(onHistory)}
+                  >
+                    {historyLabel}
+                  </button>
+                )}
                 <button
                   role="menuitem"
                   type="button"

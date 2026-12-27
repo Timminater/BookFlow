@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from flask import Blueprint, Response, jsonify, request
 
-from bookflow.core.kobo_services import KoboEntitlementError, KoboError
+from bookflow.core.kobo_delivery import delivery_summary
+from bookflow.core.kobo_services import KoboEntitlementError, KoboError, KoboRateLimitError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -146,6 +147,34 @@ def register_kobo_settings_routes(
         if not token_service.revoke_token(user_id=actor.user_id, token_id=token_id):
             return jsonify({"error": {"code": "token_not_found"}}), 404
         return jsonify({"token_id": token_id, "revoked": True})
+
+    @blueprint.get("/kobo-delivery")
+    def get_delivery() -> tuple[Response, int] | Response:
+        actor, failure = actor_or_error()
+        if failure is not None:
+            return failure
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN")
+            return jsonify(delivery_summary(conn, cast("ActorLike", actor).user_id))
+        finally:
+            conn.close()
+
+    @blueprint.post("/kobo-books/<int:book_id>/retry")
+    def retry_delivery(book_id: int) -> tuple[Response, int]:
+        actor, failure = actor_or_error()
+        if failure is not None:
+            return failure
+        try:
+            revision = sync_service.retry_book(
+                user_id=cast("ActorLike", actor).user_id, book_id=book_id
+            )
+        except KoboRateLimitError:
+            return jsonify({"error": {"code": "retry_later"}}), 429
+        except KoboEntitlementError:
+            return jsonify({"error": {"code": "book_not_found"}}), 404
+        return jsonify({"book_id": book_id, "revision": revision}), 202
 
     @blueprint.put("/kobo-books/<int:book_id>")
     def add_book(book_id: int) -> tuple[Response, int] | Response:

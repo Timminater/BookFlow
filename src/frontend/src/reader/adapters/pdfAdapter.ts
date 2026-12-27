@@ -36,11 +36,11 @@ class PdfAdapter implements ReaderAdapter {
     canvas.className = 'mx-auto block max-h-full max-w-full';
     container.replaceChildren(canvas);
     this.canvas = canvas;
-    const task = getDocument({
-      url: file.contentUrl,
-      withCredentials: true,
-      rangeChunkSize: 256 * 1024,
-    });
+    const task = getDocument(
+      file.content
+        ? { data: new Uint8Array(await file.content.arrayBuffer()) }
+        : { url: file.contentUrl, withCredentials: true, rangeChunkSize: 256 * 1024 },
+    );
     this.loadingTask = task;
     this.document = await task.promise;
     const outline = await this.document.getOutline();

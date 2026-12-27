@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 
 import { useLanguage } from '../contexts/LanguageContext';
 import { useDependencyEffect } from '../hooks/useMountEffect';
+import { readingOrigin } from '../reader/readerProgress';
 import {
   downloadLibraryFile,
   getLibraryBook,
@@ -261,7 +262,7 @@ export const BookDetailPage = ({
   onFindReleases,
   onShowToast,
 }: BookDetailPageProps) => {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const { bookId: rawBookId } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -483,6 +484,9 @@ export const BookDetailPage = ({
           <div>
             <h2 className="font-semibold text-(--text)">{t('progress.title')}</h2>
             <p className="mt-1 text-sm opacity-65">{t('progress.help')}</p>
+            {readingProgress && (
+              <p className="mt-2 text-sm">{readingOrigin(readingProgress, language)}</p>
+            )}
           </div>
           {readingPercent !== null && (
             <span className="text-sm font-semibold">{Math.round(readingPercent)}%</span>

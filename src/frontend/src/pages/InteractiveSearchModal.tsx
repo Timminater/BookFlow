@@ -10,6 +10,8 @@ import {
   toInteractiveCandidate,
   type InteractiveSearchSort,
 } from './interactiveSearchModel';
+import { rejectionLabel } from './requestsPresentation';
+import { CandidateEvidence, SearchIssues } from './SearchIssues';
 
 interface InteractiveSearchModalProps {
   requestProcess: V1RequestProcess;
@@ -28,18 +30,6 @@ const toInteractiveSearchSort = (value: string): InteractiveSearchSort =>
   value === 'title' || value === 'seeders' || value === 'size' ? value : 'score';
 const errorMessage = (caught: unknown, fallback: string): string =>
   caught instanceof Error ? caught.message : fallback;
-const runErrors = (run: V1RequestSearchRun | null): string[] => {
-  if (!run?.errors_json) return [];
-  try {
-    const parsed: unknown = JSON.parse(run.errors_json);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return Object.values(parsed).map(String);
-    }
-    return [String(parsed)];
-  } catch {
-    return [run.errors_json];
-  }
-};
 
 export const InteractiveSearchModal = ({
   requestProcess,
@@ -51,6 +41,7 @@ export const InteractiveSearchModal = ({
   onChanged,
 }: InteractiveSearchModalProps) => {
   const { t } = useLanguage();
+  const reasonLabel = (reason: string) => rejectionLabel(reason, t);
   const [candidates, setCandidates] = useState<V1Candidate[]>([]);
   const [attempts, setAttempts] = useState<V1Attempt[]>([]);
   const [searchRun, setSearchRun] = useState<V1RequestSearchRun | null>(null);
@@ -121,10 +112,18 @@ export const InteractiveSearchModal = ({
     async (runId: number) => {
       setLoadingResults(true);
       try {
-        const [candidatePage, attemptPage, runResponse] = await Promise.all([
+        // Fetch results only after the terminal run is visible. An earlier
+        // candidates response may still be empty while the run commits.
+        const runResponse = await v1Api.requestSearchRun(requestProcess.id, runId);
+        if (!mounted.current) return null;
+        if (!terminalStatuses.has(runResponse.search_run.status)) {
+          setSearchRun(runResponse.search_run);
+          setSearching(true);
+          return runResponse.search_run;
+        }
+        const [candidatePage, attemptPage] = await Promise.all([
           v1Api.candidates(requestProcess.id, runId),
           v1Api.attempts(requestProcess.id),
-          v1Api.requestSearchRun(requestProcess.id, runId),
         ]);
         if (!mounted.current) return null;
         setCandidates(candidatePage.items);
@@ -134,13 +133,17 @@ export const InteractiveSearchModal = ({
         setError(null);
         return runResponse.search_run;
       } catch (caught) {
-        if (mounted.current) setError(errorMessage(caught, t('interactiveSearch.failed')));
+        if (mounted.current) {
+          setError(errorMessage(caught, t('interactiveSearch.failed')));
+          setSearching(false);
+          clearPoll();
+        }
         return null;
       } finally {
         if (mounted.current) setLoadingResults(false);
       }
     },
-    [requestProcess.id, t],
+    [clearPoll, requestProcess.id, t],
   );
 
   const startSearch = useCallback(async () => {
@@ -168,7 +171,7 @@ export const InteractiveSearchModal = ({
   useDependencyEffect(() => {
     if (!searchRun || terminalStatuses.has(searchRun.status)) return;
     pollCount.current += 1;
-    if (pollCount.current > 80) {
+    if (pollCount.current > 120) {
       setSearching(false);
       setError(t('interactiveSearch.timeout'));
       return;
@@ -240,7 +243,6 @@ export const InteractiveSearchModal = ({
     () => filterInteractiveCandidates(presented, source, format, language),
     [presented, source, format, language],
   );
-  const errors = runErrors(searchRun);
   const sourceCount = (item: string): number =>
     item === 'all'
       ? presented.length
@@ -427,11 +429,9 @@ export const InteractiveSearchModal = ({
             {error}
           </p>
         )}
-        {errors.length > 0 && (
-          <p className="mx-5 mt-4 rounded border border-amber-400/35 bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-200">
-            {errors.join(' · ')}
-          </p>
-        )}
+        <div className="mx-5">
+          <SearchIssues errors={searchRun?.errors_json} />
+        </div>
         <div id="interactive-search-results" role="tabpanel" className="space-y-3 p-3 sm:p-5">
           {ordered.map((item) => (
             <article
@@ -451,7 +451,9 @@ export const InteractiveSearchModal = ({
                   <span className="rounded-lg bg-emerald-500/15 px-2 py-1 font-semibold">
                     {item.format}
                   </span>
-                  <span className="rounded-lg bg-(--bg-soft) px-2 py-1">{item.size}</span>
+                  <span className="rounded-lg bg-(--bg-soft) px-2 py-1">
+                    {t('interactiveSearch.size')} · {item.size}
+                  </span>
                   <span className="rounded-lg bg-(--bg-soft) px-2 py-1">
                     {item.seeders} / {item.peers} {t('interactiveSearch.peers')}
                   </span>
@@ -459,6 +461,7 @@ export const InteractiveSearchModal = ({
                     {t('interactiveSearch.score')} {item.score}
                   </span>
                 </div>
+                <CandidateEvidence data={item.candidate.normalized_json} />
                 <p
                   className={`mt-3 text-sm font-medium ${item.decision === 'eligible' ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}
                 >
@@ -466,7 +469,7 @@ export const InteractiveSearchModal = ({
                 </p>
                 {item.rejectReasons.length > 0 && (
                   <ul className="mt-1 list-disc pl-5 text-xs opacity-75">
-                    {item.rejectReasons.map((reason) => (
+                    {[...new Set(item.rejectReasons.map(reasonLabel))].map((reason) => (
                       <li key={reason}>{reason}</li>
                     ))}
                   </ul>
@@ -484,9 +487,13 @@ export const InteractiveSearchModal = ({
               </button>
             </article>
           ))}
-          {!searching && ordered.length === 0 && (
+          {!searching && !error && searchRun?.status !== 'failed' && ordered.length === 0 && (
             <p className="py-8 text-center text-sm opacity-65">
-              {t('interactiveSearch.noResults')}
+              {t(
+                searchRun?.status === 'partial'
+                  ? 'searchIssues.partialEmpty'
+                  : 'interactiveSearch.noResults',
+              )}
             </p>
           )}
         </div>

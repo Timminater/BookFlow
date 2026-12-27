@@ -68,12 +68,19 @@ class BookQueue:
         with self._lock:
             task_id = task.task_id
 
-            # Don't add if already exists and not in error/cancelled state
-            if task_id in self._status and self._status[task_id] not in [
-                QueueStatus.ERROR,
-                QueueStatus.CANCELLED,
-            ]:
-                return False
+            # A completed task can remain visible for an hour. Only a
+            # distinct request may reuse it while it is still displayed.
+            status = self._status.get(task_id)
+            if status not in (None, QueueStatus.ERROR, QueueStatus.CANCELLED):
+                previous = self._task_data.get(task_id)
+                if (
+                    status != QueueStatus.COMPLETE
+                    or previous is None
+                    or previous.request_id is None
+                    or task.request_id is None
+                    or task.request_id == previous.request_id
+                ):
+                    return False
 
             # Ensure added_time is set
             if task.added_time == 0:

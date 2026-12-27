@@ -131,14 +131,6 @@ class MonitorRuntime:
     def _record(self, monitor: sqlite3.Row, book: Any) -> None:
         provider = str(book.provider)
         provider_book_id = str(book.provider_id)
-        with self._connect() as conn:
-            existing = conn.execute(
-                """
-                SELECT book_id FROM book_provider_identifiers
-                WHERE provider = ? AND provider_book_id = ?
-                """,
-                (provider, provider_book_id),
-            ).fetchone()
         canonical = self._catalog.get_or_create_book(
             BookMatchInput(
                 title=str(book.title),
@@ -151,15 +143,27 @@ class MonitorRuntime:
             )
         )
         now_year = datetime.now(UTC).year
-        state = (
-            "present"
-            if existing is not None
-            else "future"
-            if book.publish_year is not None and book.publish_year > now_year
-            else "discovered"
-        )
         metadata = asdict(book)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                """SELECT state FROM monitor_discoveries WHERE monitor_id=?
+                AND ((provider=? AND provider_book_id=?) OR book_id=?) ORDER BY id LIMIT 1""",
+                (monitor["id"], provider, provider_book_id, canonical.book_id),
+            ).fetchone()
+            accessible = conn.execute(
+                """SELECT 1 FROM book_files f JOIN user_file_entitlements e ON e.file_id=f.id
+                WHERE f.book_id=? AND e.user_id=? AND f.import_status='imported'""",
+                (canonical.book_id, monitor["user_id"]),
+            ).fetchone()
+            state = (
+                "present"
+                if accessible
+                else "future"
+                if book.publish_year is not None and book.publish_year > now_year
+                else "discovered"
+            )
+            is_new = state == "discovered" and (existing is None or existing["state"] == "future")
             conn.execute(
                 """
                 UPDATE books SET subtitle = COALESCE(?, subtitle),
@@ -192,13 +196,14 @@ class MonitorRuntime:
                 source_identifier=provider_book_id,
                 payload=metadata,
             )
-            cursor = conn.execute(
+            conn.execute(
                 """
                 INSERT INTO monitor_discoveries
                     (monitor_id, provider, provider_book_id, book_id, state, payload_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(monitor_id, provider, provider_book_id) DO UPDATE SET
                     book_id = excluded.book_id,
+                    state=CASE WHEN monitor_discoveries.state='future' THEN excluded.state ELSE monitor_discoveries.state END,
                     payload_json = excluded.payload_json,
                     updated_at = CURRENT_TIMESTAMP
                 """,
@@ -211,8 +216,7 @@ class MonitorRuntime:
                     json.dumps(metadata, sort_keys=True, default=str),
                 ),
             )
-            is_new = cursor.rowcount == 1 and existing is None
-        if not is_new or state == "future":
+        if not is_new:
             return
         action = str(monitor["action"])
         if action in {"request", "auto_acquire"}:

@@ -31,7 +31,27 @@ const EmptyState = ({ children }: { children: string }) => (
 );
 
 export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAuditPanelProps) => {
-  const { language } = useLanguage();
+  const { language, t } = useLanguage();
+  const labels: Record<string, string> = {
+    builtin: t('admin.builtin'),
+    login: t('admin.loginEvent'),
+    logout: t('admin.logoutEvent'),
+    login_failed: t('admin.loginFailedEvent'),
+    failed: t('interactiveSearch.status.failed'),
+    success: t('admin.success'),
+    blocked: t('admin.blocked'),
+    revoked: t('admin.revoked'),
+    complete: t('interactiveSearch.status.completed'),
+    completed: t('interactiveSearch.status.completed'),
+    cancelled: t('catalogDetail.request.cancelled'),
+    error: t('interactiveSearch.status.failed'),
+    admin: t('admin.roleAdmin'),
+    user: t('admin.roleUser'),
+    'request-only': t('admin.requestOnly'),
+    'download-capable': t('admin.downloadCapable'),
+  };
+  const auditLabel = (name: string) =>
+    Object.hasOwn(labels, name) ? labels[name] : name.replaceAll('_', ' ');
   const text = useCallback((en: string, nl: string) => (language === 'nl' ? nl : en), [language]);
   const [audit, setAudit] = useState<AdminUserAudit | null>(null);
   const [internalTab, setInternalTab] = useState<AuditTab>(user ? 'profile' : 'logins');
@@ -133,13 +153,13 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
             [text('Username', 'Gebruikersnaam'), user.username],
             [text('Display name', 'Weergavenaam'), user.display_name || '-'],
             [text('Email address', 'E-mailadres'), user.email || '-'],
-            [text('Authentication', 'Authenticatie'), user.auth_source],
-            [text('Role', 'Rol'), user.role],
+            [text('Authentication', 'Authenticatie'), auditLabel(user.auth_source)],
+            [text('Role', 'Rol'), auditLabel(user.role)],
             [
               text('Account status', 'Accountstatus'),
               user.is_active ? text('Active', 'Actief') : text('Inactive', 'Inactief'),
             ],
-            [text('Library access', 'Bibliotheektoegang'), user.library_capability],
+            [text('Library access', 'Bibliotheektoegang'), auditLabel(user.library_capability)],
             [
               text('Automatically approve own requests', 'Eigen verzoeken automatisch goedkeuren'),
               user.auto_approve_requests ? text('Yes', 'Ja') : text('No', 'Nee'),
@@ -182,7 +202,7 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
             </EmptyState>
           ) : (
             <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-              <table className="min-w-full text-left text-xs">
+              <table className="account-table min-w-full text-left text-xs">
                 <thead className="bg-(--bg-soft)">
                   <tr>
                     <th className="px-3 py-2 font-medium">{text('Last seen', 'Laatst gezien')}</th>
@@ -195,21 +215,35 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                 <tbody className="divide-y divide-(--border-muted)">
                   {authentication.sessions.map((item) => (
                     <tr key={item.id}>
-                      <td className="px-3 py-2 whitespace-nowrap">
+                      <td
+                        data-label={text('Last seen', 'Laatst gezien')}
+                        className="px-3 py-2 whitespace-nowrap"
+                      >
                         {formatDate(item.last_seen_at, language)}
                       </td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">{item.source_ip}</td>
-                      <td className="px-3 py-2">{item.auth_source}</td>
-                      <td className="px-3 py-2">
+                      <td
+                        data-label={text('IP address', 'IP-adres')}
+                        className="px-3 py-2 font-mono whitespace-nowrap"
+                      >
+                        {item.source_ip}
+                      </td>
+                      <td data-label={text('Source', 'Bron')} className="px-3 py-2">
+                        {auditLabel(item.auth_source)}
+                      </td>
+                      <td data-label={text('Status', 'Status')} className="px-3 py-2">
                         {item.is_active ? text('Active', 'Actief') : text('Ended', 'Beëindigd')}
                       </td>
-                      <td className="px-3 py-2 text-right">
+                      <td data-label={text('Actions', 'Acties')} className="px-3 py-2 text-right">
                         {item.is_active && (
                           <button
                             type="button"
                             disabled={revoking === item.id}
-                            onClick={() => void revokeSession(item.id)}
-                            className="text-red-600 hover:underline disabled:opacity-50"
+                            onClick={() => {
+                              // oxlint-disable-next-line no-alert -- identify the session before disconnecting a reader.
+                              if (window.confirm(t('admin.revokeSession', { ip: item.source_ip })))
+                                void revokeSession(item.id);
+                            }}
+                            className="text-red-800 hover:underline disabled:opacity-50 dark:text-red-200"
                           >
                             {revoking === item.id
                               ? text('Revoking…', 'Intrekken…')
@@ -226,7 +260,7 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
 
           {authentication.recent_events.length > 0 && (
             <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-              <table className="min-w-full text-left text-xs">
+              <table className="account-table min-w-full text-left text-xs">
                 <thead className="bg-(--bg-soft)">
                   <tr>
                     <th className="px-3 py-2 font-medium">{text('Time', 'Tijd')}</th>
@@ -238,12 +272,21 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                 <tbody className="divide-y divide-(--border-muted)">
                   {authentication.recent_events.map((item) => (
                     <tr key={item.id}>
-                      <td className="px-3 py-2 whitespace-nowrap">
+                      <td data-label={text('Time', 'Tijd')} className="px-3 py-2 whitespace-nowrap">
                         {formatDate(item.created_at, language)}
                       </td>
-                      <td className="px-3 py-2">{item.event_type.replace('_', ' ')}</td>
-                      <td className="px-3 py-2">{item.outcome}</td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">{item.source_ip}</td>
+                      <td data-label={text('Event', 'Gebeurtenis')} className="px-3 py-2">
+                        {auditLabel(item.event_type)}
+                      </td>
+                      <td data-label={text('Result', 'Resultaat')} className="px-3 py-2">
+                        {auditLabel(item.outcome)}
+                      </td>
+                      <td
+                        data-label={text('IP address', 'IP-adres')}
+                        className="px-3 py-2 font-mono whitespace-nowrap"
+                      >
+                        {item.source_ip}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -263,7 +306,7 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
           </EmptyState>
         ) : (
           <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-            <table className="min-w-full text-left text-xs">
+            <table className="account-table min-w-full text-left text-xs">
               <thead className="bg-(--bg-soft)">
                 <tr>
                   <th className="px-3 py-2 font-medium">{text('Time', 'Tijd')}</th>
@@ -275,15 +318,19 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
               <tbody className="divide-y divide-(--border-muted)">
                 {history.map((item) => (
                   <tr key={item.id}>
-                    <td className="px-3 py-2 whitespace-nowrap">
+                    <td data-label={text('Time', 'Tijd')} className="px-3 py-2 whitespace-nowrap">
                       {formatDate(item.terminal_at, language)}
                     </td>
-                    <td className="px-3 py-2">
+                    <td data-label={text('Title', 'Titel')} className="px-3 py-2">
                       {item.title}
                       {item.author ? <span className="block opacity-60">{item.author}</span> : null}
                     </td>
-                    <td className="px-3 py-2">{item.format || item.content_type || '-'}</td>
-                    <td className="px-3 py-2">{item.final_status}</td>
+                    <td data-label={text('Format', 'Formaat')} className="px-3 py-2">
+                      {item.format || item.content_type || '-'}
+                    </td>
+                    <td data-label={text('Result', 'Resultaat')} className="px-3 py-2">
+                      {auditLabel(item.final_status)}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -353,7 +400,7 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
             </EmptyState>
           ) : (
             <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-              <table className="min-w-full text-left text-xs">
+              <table className="account-table min-w-full text-left text-xs">
                 <thead className="bg-(--bg-soft)">
                   <tr>
                     <th className="px-3 py-2 font-medium">{text('Time', 'Tijd')}</th>
@@ -372,14 +419,28 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                 <tbody className="divide-y divide-(--border-muted)">
                   {downloads.recent_downloads.map((item) => (
                     <tr key={item.id}>
-                      <td className="px-3 py-2 whitespace-nowrap">
+                      <td data-label={text('Time', 'Tijd')} className="px-3 py-2 whitespace-nowrap">
                         {formatDate(item.created_at, language)}
                       </td>
-                      <td className="px-3 py-2">{item.file_name}</td>
-                      <td className="px-3 py-2">{item.file_format || '-'}</td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">{item.source_ip}</td>
-                      <td className="px-3 py-2">{item.channel === 'kobo' ? 'Kobo' : 'Web'}</td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">
+                      <td data-label={text('File', 'Bestand')} className="px-3 py-2">
+                        {item.file_name}
+                      </td>
+                      <td data-label={text('Format', 'Formaat')} className="px-3 py-2">
+                        {item.file_format || '-'}
+                      </td>
+                      <td
+                        data-label={text('IP address', 'IP-adres')}
+                        className="px-3 py-2 font-mono whitespace-nowrap"
+                      >
+                        {item.source_ip}
+                      </td>
+                      <td data-label={text('Channel', 'Kanaal')} className="px-3 py-2">
+                        {item.channel === 'kobo' ? 'Kobo' : 'Web'}
+                      </td>
+                      <td
+                        data-label={text('Session / registration ID', 'Sessie- / registratie-ID')}
+                        className="px-3 py-2 font-mono whitespace-nowrap"
+                      >
                         {item.channel === 'kobo'
                           ? (item.kobo_registration_id ??
                             (item.kobo_token_id != null
@@ -390,7 +451,11 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                               : '-'))
                           : (item.web_session_id ?? '-')}
                       </td>
-                      <td className="max-w-72 truncate px-3 py-2" title={item.user_agent || ''}>
+                      <td
+                        data-label={text('Browser / client', 'Browser / client')}
+                        className="max-w-72 truncate px-3 py-2"
+                        title={item.user_agent || ''}
+                      >
                         {item.user_agent || '-'}
                       </td>
                     </tr>
@@ -412,7 +477,7 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
           </EmptyState>
         ) : (
           <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-            <table className="min-w-full text-left text-xs">
+            <table className="account-table min-w-full text-left text-xs">
               <thead className="bg-(--bg-soft)">
                 <tr>
                   <th className="px-3 py-2 font-medium">{text('IP address', 'IP-adres')}</th>
@@ -424,12 +489,24 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
               <tbody className="divide-y divide-(--border-muted)">
                 {ipAddresses.map((item) => (
                   <tr key={item.source_ip}>
-                    <td className="px-3 py-2 font-mono whitespace-nowrap">{item.source_ip}</td>
-                    <td className="px-3 py-2 whitespace-nowrap">
+                    <td
+                      data-label={text('IP address', 'IP-adres')}
+                      className="px-3 py-2 font-mono whitespace-nowrap"
+                    >
+                      {item.source_ip}
+                    </td>
+                    <td
+                      data-label={text('Last seen', 'Laatst gezien')}
+                      className="px-3 py-2 whitespace-nowrap"
+                    >
                       {formatDate(item.last_seen_at, language)}
                     </td>
-                    <td className="px-3 py-2">{item.event_count}</td>
-                    <td className="px-3 py-2">{item.sources.join(', ')}</td>
+                    <td data-label={text('Events', 'Gebeurtenissen')} className="px-3 py-2">
+                      {item.event_count}
+                    </td>
+                    <td data-label={text('Seen via', 'Gezien via')} className="px-3 py-2">
+                      {item.sources.join(', ')}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -496,7 +573,7 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
             </EmptyState>
           ) : (
             <div className="overflow-x-auto rounded-lg border border-(--border-muted)">
-              <table className="min-w-full text-left text-xs">
+              <table className="account-table min-w-full text-left text-xs">
                 <thead className="bg-(--bg-soft)">
                   <tr>
                     <th className="px-3 py-2 font-medium">{text('Time', 'Tijd')}</th>
@@ -509,17 +586,26 @@ export const UserAuditPanel = ({ userId, user, activeTab, onTabChange }: UserAud
                 <tbody className="divide-y divide-(--border-muted)">
                   {kobo.recent_syncs.map((sync) => (
                     <tr key={sync.id}>
-                      <td className="px-3 py-2 whitespace-nowrap">
+                      <td data-label={text('Time', 'Tijd')} className="px-3 py-2 whitespace-nowrap">
                         {formatDate(sync.created_at, language)}
                       </td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">{sync.source_ip}</td>
-                      <td className="px-3 py-2">{sync.changes_sent}</td>
-                      <td className="px-3 py-2">{sync.duration_ms} ms</td>
-                      <td className="px-3 py-2">
+                      <td
+                        data-label={text('IP address', 'IP-adres')}
+                        className="px-3 py-2 font-mono whitespace-nowrap"
+                      >
+                        {sync.source_ip}
+                      </td>
+                      <td data-label={text('Changes', 'Wijzigingen')} className="px-3 py-2">
+                        {sync.changes_sent}
+                      </td>
+                      <td data-label={text('Duration', 'Duur')} className="px-3 py-2">
+                        {sync.duration_ms} ms
+                      </td>
+                      <td data-label={text('Status', 'Status')} className="px-3 py-2">
                         <span
                           className={sync.status === 'failed' ? 'text-red-600' : 'text-emerald-600'}
                         >
-                          {sync.error_code || sync.status}
+                          {sync.error_code || auditLabel(sync.status)}
                         </span>
                       </td>
                     </tr>

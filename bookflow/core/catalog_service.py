@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from bookflow.core.book_inspection import inspect_epub, record_inspection
 from bookflow.core.book_matcher import (
     BookMatch,
     BookMatchCandidate,
@@ -22,6 +23,7 @@ from bookflow.core.catalog_storage_lease import (
     catalog_book_lease_key,
     catalog_path_lease_key,
 )
+from bookflow.core.request_workflow_service import RequestWorkflowService
 
 _RETIRED_AUDIO_FILE_FORMATS = frozenset(
     {"aac", "flac", "m4a", "m4b", "mp3", "ogg", "opus", "wav", "wma"}
@@ -34,6 +36,15 @@ if TYPE_CHECKING:
 
 class CatalogServiceError(RuntimeError):
     """Raised when a catalog invariant cannot be maintained."""
+
+
+class RejectedImportError(CatalogServiceError):
+    """The candidate's content cannot fulfil this request."""
+
+
+def check_import_size(size_bytes: int, max_size_bytes: int | None) -> None:
+    if max_size_bytes is not None and size_bytes > max_size_bytes:
+        raise RejectedImportError("Downloaded file exceeds the request size limit")
 
 
 def _raise_book_deleting() -> None:
@@ -312,8 +323,14 @@ class CatalogService:
         release_source: str | None = None,
         content_type: str | None = None,
         derived_from_file_id: int | None = None,
+        request_attempt_id: int | None = None,
     ) -> dict[str, Any]:
         """Persist a published central file or return the existing SHA record."""
+        inspection = (
+            inspect_epub(published_file.path)
+            if published_file.file_format in {"epub", "kepub"}
+            else None
+        )
         normalized_content_type = self._file_content_type(
             content_type=content_type,
             file_format=published_file.file_format,
@@ -337,12 +354,16 @@ class CatalogService:
                 ).fetchone()
                 if existing is not None:
                     if int(existing["book_id"]) != book_id:
-                        raise CatalogServiceError(
+                        raise RejectedImportError(
                             "This file is already attached to a different Book"
                         )
                     if existing["import_status"] == "quarantined":
-                        raise CatalogServiceError(
+                        raise RejectedImportError(
                             "This file was quarantined and cannot be reimported"
+                        )
+                    if request_attempt_id is not None:
+                        RequestWorkflowService(self._db_path).finish_attempt(
+                            conn, request_attempt_id, existing["id"]
                         )
                     conn.commit()
                     return dict(existing)
@@ -374,12 +395,19 @@ class CatalogService:
                 row = conn.execute(
                     "SELECT * FROM book_files WHERE id = ?", (cursor.lastrowid,)
                 ).fetchone()
-                if row is not None:
+                if inspection and row is not None:
+                    record_inspection(conn, row["id"], inspection)
+                if row is not None and request_attempt_id is not None:
+                    RequestWorkflowService(self._db_path).finish_attempt(
+                        conn, request_attempt_id, row["id"]
+                    )
+                elif row is not None:
                     # A manual/external import must converge with the normal
                     # request_process path.  Every requester for this Book gets a
                     # usable entitlement; pending rows are no longer allowed
                     # to hide an already available file behind approval.
                     now = self._now()
+                    RequestWorkflowService.withdraw_missing_replacements(conn, book_id)
                     requests = conn.execute(
                         """SELECT * FROM requests WHERE book_id=? AND content_type=?
                            AND status IN ('pending_approval','approved')""",
@@ -429,6 +457,8 @@ class CatalogService:
         source_roots: tuple[PathInput, ...],
         release_source: str | None = None,
         content_type: str | None = None,
+        request_attempt_id: int | None = None,
+        max_size_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Publish and register one import under the deletion-compatible leases.
 
@@ -460,6 +490,7 @@ class CatalogService:
             )
             object_lease.acquire()
             object_lease_acquired = True
+            check_import_size(published.size_bytes, max_size_bytes)
             # The book lease is still owned, but repeat the durable tombstone
             # check after publication so future alternate callers cannot turn a
             # stale plan into a resurrected catalog record.
@@ -474,6 +505,7 @@ class CatalogService:
                 published_file=published,
                 release_source=release_source,
                 content_type=content_type,
+                request_attempt_id=request_attempt_id,
             )
         except Exception:
             # Only remove an orphan while the same object key is fenced; a

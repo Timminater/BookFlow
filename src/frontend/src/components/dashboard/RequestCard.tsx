@@ -26,6 +26,9 @@ export const RequestCard = ({ request }: { request: V1UserRequest }) => {
   const { language, t } = useLanguage();
   const tone = requestStatusTone(request.status, request.delivery_state);
   const kind = requestStatusKind(request.status, request.delivery_state);
+  const label = request.search_error
+    ? t(request.search_error === 'partial_source_failure' ? 'requests.partial' : 'requests.outage')
+    : t(STATUS_KEYS[kind]);
   const formattedDate = new Date(request.created_at).toLocaleDateString(
     language === 'nl' ? 'nl-NL' : 'en-GB',
     { day: 'numeric', month: 'short', year: 'numeric' },
@@ -34,7 +37,7 @@ export const RequestCard = ({ request }: { request: V1UserRequest }) => {
   return (
     <Link
       to={`/catalog/${request.book_id}`}
-      aria-label={`${request.title}: ${t(STATUS_KEYS[kind])}`}
+      aria-label={`${request.title}: ${label}`}
       className="group relative min-h-36 w-full max-w-[19rem] shrink-0 snap-start overflow-hidden rounded-xl border border-(--border-muted) bg-(--bg-soft) shadow-lg transition duration-200 hover:-translate-y-0.5 hover:border-violet-500/60 focus-visible:ring-2 focus-visible:ring-violet-500 sm:max-w-[23rem]"
     >
       {request.cover_url && (
@@ -59,7 +62,7 @@ export const RequestCard = ({ request }: { request: V1UserRequest }) => {
           <span
             className={`mt-auto inline-flex max-w-full self-start truncate rounded-full px-2 py-1 text-[10px] font-semibold ${STATUS_CLASSES[tone]}`}
           >
-            {t(STATUS_KEYS[kind])}
+            {label}
           </span>
         </div>
         <div className="m-3 ml-0 aspect-[2/3] w-16 shrink-0 self-center overflow-hidden rounded-lg border border-white/10 bg-slate-800 sm:w-20">

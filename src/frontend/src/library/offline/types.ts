@@ -34,6 +34,8 @@ export interface OfflineBook extends OfflineBookMetadata {
 }
 
 export interface PendingProgress extends ReadingProgress {
+  /** Absent only for actions queued by earlier versions. */
+  actionId?: string;
   accountId: string;
   bookId: number;
   fileId: number;

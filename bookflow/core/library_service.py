@@ -24,6 +24,7 @@ from bookflow.core.request_helpers import (
     normalize_positive_int,
     now_utc_iso,
 )
+from bookflow.core.request_workflow_service import RequestWorkflowService
 
 logger = setup_logger(__name__)
 
@@ -427,6 +428,24 @@ class LibraryService:
                         WHERE user_id = ?
                         """,
                         (revision, changed_at, normalized_user_id),
+                    )
+                # Withdrawing a book also withdraws automatic replacement intent.
+                # Keep deliberate new requests for this title independent.
+                replacements = conn.execute(
+                    f"""SELECT id,request_process_id FROM requests
+                        WHERE user_id=? AND book_id IN ({placeholders}) AND status='approved'
+                          AND approval_source IS NULL
+                          AND request_process_id IN (SELECT request_process_id FROM incorrect_file_reports)
+                    """,  # noqa: S608 - only the placeholder count is generated.
+                    (normalized_user_id, *book_ids),
+                ).fetchall()
+                for replacement in replacements:
+                    conn.execute(
+                        "UPDATE requests SET status='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (replacement["id"],),
+                    )
+                    RequestWorkflowService.remove_recipient(
+                        conn, replacement["id"], replacement["request_process_id"]
                     )
                 cursor = conn.execute(
                     f"""
